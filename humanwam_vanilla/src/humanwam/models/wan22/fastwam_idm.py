@@ -7,6 +7,7 @@ import torch.nn.functional as F
 from humanwam.utils.logging_config import get_logger
 
 from .fastwam_joint import FastWAMJoint
+from .future_3d import NUM_QUERIES, Future3DExpert, OmegaTeacher, extend_idm_attention_mask
 
 logger = get_logger(__name__)
 
@@ -19,6 +20,29 @@ class FastWAMIDM(FastWAMJoint):
     # Three-view layouts: W0 uses the packed [H0..Hn, W0]
     # interface (Wrist observation-only); Future uses the dense latent T canvas.
     IDM_TRAIN_LAYOUTS = frozenset({"pixel", "robotwin_latent_tshape", "robotwin_packed_multiview"})
+
+    future_3d_enabled = False
+
+    def configure_future_3d(self, *, omega_checkpoint_path=None, lambda_3d=1.0, action_reads_3d=True):
+        if self.video_vae_layout != "robotwin_packed_multiview" or self.goal_enabled:
+            raise ValueError("Omega Future3D currently requires Vanilla's packed W0 IDM path")
+        if not torch.isfinite(torch.tensor(lambda_3d)) or lambda_3d < 0:
+            raise ValueError("lambda_3d must be finite and nonnegative")
+        if lambda_3d == 0 and not action_reads_3d:
+            raise ValueError("Disable the 3D expert if it has neither supervision nor action conditioning")
+        expert = Future3DExpert(
+            layers=self.mot.num_layers, num_heads=self.mot.num_heads, head_dim=self.mot.attn_head_dim,
+            num_train_timesteps=self.train_video_scheduler.num_train_timesteps,
+            use_gradient_checkpointing=self.video_expert.use_gradient_checkpointing,
+        ).to(device=self.device, dtype=self.torch_dtype)
+        self.mot.mixtures["future_3d"] = expert
+        self.mot.expert_order.insert(self.mot.expert_order.index("action"), "future_3d")
+        self.future_3d_enabled = True
+        self.action_reads_3d = action_reads_3d
+        self.lambda_3d = float(lambda_3d)
+        self.omega_teacher = OmegaTeacher(omega_checkpoint_path, self.torch_dtype)
+        logger.info("W0 Future3D enabled: queries=%d, action_reads_3d=%s, lambda_3d=%g",
+                    NUM_QUERIES, action_reads_3d, self.lambda_3d)
 
     @staticmethod
     def _concat_teacher_forcing_freqs(noisy_freqs: torch.Tensor, cond_freqs: torch.Tensor) -> torch.Tensor:
@@ -280,7 +304,7 @@ class FastWAMIDM(FastWAMJoint):
                 device=merged_video_tokens.device,
             )
 
-        tokens_out = self.mot(
+        mot_inputs = dict(
             embeds_all={
                 "video": merged_video_tokens,
                 "action": action_pre["tokens"],
@@ -305,6 +329,25 @@ class FastWAMIDM(FastWAMJoint):
                 "action": action_pre["t_mod"],
             },
         )
+
+        if self.future_3d_enabled:
+            expert = self.mot.mixtures["future_3d"]
+            goal = expert.prepare(batch_size)
+            mot_inputs["attention_mask"] = extend_idm_attention_mask(
+                attention_mask, noisy_video_seq_len + cond_video_seq_len, self.action_reads_3d
+            )
+            mot_inputs["embeds_all"]["future_3d"] = goal["tokens"]
+            mot_inputs["freqs_all"]["future_3d"] = goal["freqs"]
+            mot_inputs["t_mod_all"]["future_3d"] = goal["t_mod"]
+            if self.lambda_3d > 0:
+                mot_inputs["capture_future_3d_layers"] = expert.student_layers
+        tokens_out = self.mot(**mot_inputs)
+        loss_3d = None
+        if self.future_3d_enabled and self.lambda_3d > 0:
+            tokens_out, captured = tokens_out
+            loss_3d = expert.distillation_loss(
+                captured, self.omega_teacher, sample["future_3d_rgb"], sample["future_3d_valid"]
+            )
 
         # Only the noisy-video half contributes to video denoising loss.
         pred_video_tokens = tokens_out["video"][:, :noisy_video_seq_len]
@@ -384,6 +427,9 @@ class FastWAMIDM(FastWAMJoint):
             "loss_action": self.loss_lambda_action * float(loss_action.detach().item()),
             "idm_cond_noised_fraction": float(cond_noise_mask.float().mean().item()),
         }
+        if loss_3d is not None:
+            loss_total = loss_total + self.lambda_3d * loss_3d
+            loss_dict["loss_3d"] = self.lambda_3d * float(loss_3d.detach().item())
         for view_name, view_loss in view_video_losses.items():
             loss_dict[f"loss_video_{view_name}"] = float(view_loss.detach().float().mean().item())
         if self.video_vae_layout == "robotwin_latent_tshape":
@@ -579,6 +625,15 @@ class FastWAMIDM(FastWAMJoint):
             },
             video_attention_mask=attention_mask[:video_seq_len, :video_seq_len],
         )
+
+        if self.future_3d_enabled and self.action_reads_3d:
+            attention_mask = extend_idm_attention_mask(attention_mask, video_seq_len, True)
+            goal_end = video_seq_len + NUM_QUERIES
+            goal = self.mot.mixtures["future_3d"].prepare(latents_video.shape[0])
+            video_kv_cache = self.mot.prefill_future_3d_cache(
+                video_kv_cache, goal, attention_mask[video_seq_len:goal_end, :goal_end],
+            )
+            video_seq_len = goal_end  # The action cache now contains [video, G].
 
         infer_timesteps_action, infer_deltas_action = self.infer_action_scheduler.build_inference_schedule(
             num_inference_steps=num_inference_steps,

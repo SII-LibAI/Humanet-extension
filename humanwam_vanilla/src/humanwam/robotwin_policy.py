@@ -57,7 +57,11 @@ class RoboTwinPolicy:
         self.seed, self.steps, self.chunk_index = int(seed), int(steps), 0
         cfg.model.load_text_encoder = True
         self.model = instantiate(cfg.model, model_dtype=self.dtype, device=device)
-        self.model.load_checkpoint(str(checkpoint))
+        payload = self.model.load_checkpoint(str(checkpoint))
+        if getattr(self.model, "future_3d_enabled", False) and self.model.action_reads_3d:
+            if not any(key.startswith("mixtures.future_3d.") for key in payload["mot"]):
+                raise ValueError("This eval config uses 3D conditioning but the checkpoint has no trained Future3D branch")
+        del payload
         self.model.eval()
         if self.model.video_vae_layout != 'robotwin_packed_multiview':
             raise ValueError('This adapter implements the W0 packed three-view protocol')

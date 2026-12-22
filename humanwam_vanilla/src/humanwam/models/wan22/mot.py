@@ -454,6 +454,33 @@ class MoT(nn.Module):
         return (kv_cache, x) if return_tokens else kv_cache
 
     @torch.no_grad()
+    def prefill_future_3d_cache(
+        self,
+        video_cache: list[dict[str, torch.Tensor]],
+        future_3d_pre: dict[str, torch.Tensor],
+        attention_mask: torch.Tensor,
+    ) -> list[dict[str, torch.Tensor]]:
+        """Extend a static video prefix with per-layer G K/V before action denoising."""
+        expert = self.mixtures["future_3d"]
+        x = future_3d_pre["tokens"]
+        prefix = []
+        for layer, (block, video) in enumerate(zip(expert.blocks, video_cache, strict=True)):
+            q, k, v, residual, gate, shift, scale, ffn_gate, checkpoint = self._build_expert_attention_io(
+                expert, block, x, future_3d_pre["freqs"], future_3d_pre["t_mod"]
+            )
+            key = torch.cat((video["k"], k), dim=1)
+            value = torch.cat((video["v"], v), dim=1)
+            prefix.append({"k": key, "v": value})
+            if layer + 1 < self.num_layers:
+                mixed = self._mixed_attention(q, key, value, attention_mask)
+                x = self._apply_post_with_optional_checkpoint(
+                    block=block, residual_x=residual, gate_msa=gate, shift_mlp=shift,
+                    scale_mlp=scale, gate_mlp=ffn_gate, use_gradient_checkpointing=checkpoint,
+                    mixed_slice=mixed, context_payload=None,
+                )
+        return prefix
+
+    @torch.no_grad()
     def prefill_cross_attn_cache(
         self,
         expert_name: str,
@@ -564,6 +591,7 @@ class MoT(nn.Module):
         context_all: Dict[str, Optional[dict]],
         t_mod_all: Dict[str, torch.Tensor],
         joint_mask_spec: Optional[Union[Tuple[int, int], Tuple[int, int, str]]] = None,
+        capture_future_3d_layers: tuple[int, ...] = (),
     ):
         # Delimit iterations only when the safe IO helper actually uses a
         # CUDAGraph mode. The checkpoint-replayed post helper is independently
@@ -572,6 +600,7 @@ class MoT(nn.Module):
             torch.compiler.cudagraph_mark_step_begin()
 
         tokens_all = {k: v for k, v in embeds_all.items()}
+        captured = {}
 
         for layer_idx in range(self.num_layers):
             q_chunks = []
@@ -652,5 +681,7 @@ class MoT(nn.Module):
 
                 tokens_all[name] = updated_tokens
                 start = end
+            if layer_idx in capture_future_3d_layers:
+                captured[layer_idx] = tokens_all["future_3d"]
 
-        return tokens_all
+        return (tokens_all, captured) if capture_future_3d_layers else tokens_all

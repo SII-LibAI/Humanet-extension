@@ -88,6 +88,7 @@ def create_fastwam(
     head_only_replay_end_ratio: float = 0.0,
     head_only_replay_decay_steps: int = 0,
     model_class: str | None = None,
+    future_3d: DictConfig | dict | None = None,
 ):
     from .models.wan22.fastwam import FastWAM
 
@@ -121,7 +122,7 @@ def create_fastwam(
     if isinstance(action_component_indices, DictConfig):
         action_component_indices = OmegaConf.to_container(action_component_indices, resolve=True)
 
-    return implementation.from_wan22_pretrained(
+    model = implementation.from_wan22_pretrained(
         device=device,
         torch_dtype=model_dtype,
         model_id=model_id,
@@ -204,10 +205,18 @@ def create_fastwam(
         head_only_replay_end_ratio=float(head_only_replay_end_ratio),
         head_only_replay_decay_steps=int(head_only_replay_decay_steps),
     )
+    if future_3d is not None and future_3d.get("enabled", False):
+        settings = dict(future_3d)
+        settings.pop("enabled")
+        if not hasattr(model, "configure_future_3d"):
+            raise ValueError("Future3D is supported by FastWAMIDM")
+        model.configure_future_3d(**settings)
+    return model
 
 
-def build_datasets(data_cfg: DictConfig):
-    train_ds = instantiate(data_cfg.train)
+def build_datasets(data_cfg: DictConfig, *, future_3d_supervision=False):
+    extra = {"future_3d_supervision": True} if future_3d_supervision else {}
+    train_ds = instantiate(data_cfg.train, **extra)
     if data_cfg.get("val") is None:
         val_ds = train_ds
     else:
@@ -216,7 +225,7 @@ def build_datasets(data_cfg: DictConfig):
         val_stats_path = data_cfg.val.get("pretrained_norm_stats")
         pretrained_norm_stats = val_stats_path or train_stats_path or default_stats_path
         logger.info("Building val dataset with pretrained_norm_stats: %s", pretrained_norm_stats)
-        val_ds = instantiate(data_cfg.val, pretrained_norm_stats=pretrained_norm_stats)
+        val_ds = instantiate(data_cfg.val, pretrained_norm_stats=pretrained_norm_stats, **extra)
     return train_ds, val_ds
 
 
@@ -275,6 +284,11 @@ def _seed_model_initialization(seed: int) -> None:
 def run_training(cfg: DictConfig):
     from humanwam.config import configure_launch
     configure_launch(cfg)
+    future_3d = cfg.model.get("future_3d")
+    if future_3d and future_3d.get("enabled", False) and float(future_3d.get("lambda_3d", 1.0)) > 0:
+        path = future_3d.get("omega_checkpoint_path")
+        if path is None or not Path(path).is_file():
+            raise FileNotFoundError("Set model.future_3d.omega_checkpoint_path to the local VGGT-Omega weights")
     model_device = _resolve_train_device()
     from .trainer import Wan22Trainer
     setup_logging(
@@ -292,7 +306,9 @@ def run_training(cfg: DictConfig):
     model_dtype = _mixed_precision_to_model_dtype(mixed_precision)
     _seed_model_initialization(int(cfg.seed))
     model = instantiate(cfg.model, model_dtype=model_dtype, device=model_device)
-    train_ds, val_ds = build_datasets(cfg.data)
+    train_ds, val_ds = build_datasets(
+        cfg.data, future_3d_supervision=getattr(model, "future_3d_enabled", False) and model.lambda_3d > 0,
+    )
     train_ds = _maybe_wrap_video_augmentation(cfg, train_ds)
 
     trainer = Wan22Trainer(

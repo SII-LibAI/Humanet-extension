@@ -1,0 +1,8 @@
+_base_: robotwin.yaml
+
+model:
+  future_3d:
+    enabled: true
+    action_reads_3d: true
+    lambda_3d: 1.0
+    omega_checkpoint_path: null

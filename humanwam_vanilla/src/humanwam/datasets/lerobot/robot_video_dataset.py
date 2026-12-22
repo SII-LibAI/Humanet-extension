@@ -913,6 +913,18 @@ def _install_video_cache(base_lerobot_dataset, cache_dir, build_workers=16, targ
     return caches
 
 
+def _future_main_view(video, image_is_pad):
+    """Return the pre-augmentation last head image from W0 pixels."""
+    if video.ndim == 5:
+        head = video[0, :, -1]
+    elif video.ndim == 4 and video.shape[-2:] == (384, 352):
+        head = video[:, -1, :256]
+    else:
+        raise ValueError("Omega W0 targets require separate views or a 384x352 T-canvas")
+    rgb = head.float().div(255) if head.dtype == torch.uint8 else head.float().add(1).mul(0.5)
+    return rgb.clamp_(0, 1).contiguous(), ~torch.as_tensor(image_is_pad[-1], dtype=torch.bool)
+
+
 class RobotVideoDataset(torch.utils.data.Dataset):
     def __init__(
         self,
@@ -954,6 +966,7 @@ class RobotVideoDataset(torch.utils.data.Dataset):
         preload_video_cache: bool = False, # decode all videos once into an on-disk uint8 memmap; serve frames with zero decode
         preload_cache_workers: int = 16,
         video_cache_dir: Optional[str] = None, # where the decoded-frame memmaps live (required if preload_video_cache)
+        future_3d_supervision: bool = False,
         goal_supervision: bool = False, # GoalWAM: also emit the trajectory terminal frame as `goal_image`
         merged_video_cache_dir: Optional[str] = None, # pre-merged float cache: decode+resize+concat baked offline; train-time load = memmap read (zero decode). Mutually exclusive with preload_video_cache.
         merged_video_cache_dtype: str = "float32", # float32 v2 or bit-exact model-input bfloat16 v3.
@@ -1365,6 +1378,9 @@ class RobotVideoDataset(torch.utils.data.Dataset):
         self.concat_multi_camera = concat_multi_camera
         self.override_instruction = override_instruction
         self.goal_supervision = bool(goal_supervision)
+        self.future_3d_supervision = future_3d_supervision
+        if self.future_3d_supervision and video_latent_cache_dir:
+            raise ValueError("Omega supervision requires RGB frames. Use a merged pixel cache or decode the MP4s.")
         self.emit_camera_pose_delta = bool(emit_camera_pose_delta)
         self.camera_pose_delta_source = str(camera_pose_delta_source).strip().lower()
         if self.camera_intrinsics_warp is not None:
@@ -1608,6 +1624,15 @@ class RobotVideoDataset(torch.utils.data.Dataset):
             )
             bottom = torch.cat([cam_left, cam_right], dim=-1)  # [T, C, 128, 448]
             video = torch.cat([cam_top, bottom], dim=-2)  # [T, C, 384, 448]
+        elif self.concat_multi_camera == "robotwin_tshape_384x352":
+            if num_cameras != 3:
+                raise ValueError("The W0 T-canvas requires head, left wrist and right wrist cameras")
+            head, left, right = (
+                transforms_F.resize(multicam[i], size=size, antialias=True)
+                for i, size in enumerate(((256, 352), (128, 176), (128, 176)))
+            )
+            canvas = torch.cat((head, torch.cat((left, right), dim=-1)), dim=-2)
+            return self.normalize_transform(canvas).permute(1, 0, 2, 3).contiguous()
         elif self.concat_multi_camera == "robotwin":
             cam_top = transforms_F.resize(
                 multicam[0], size=[256, 320],
@@ -1801,6 +1826,8 @@ class RobotVideoDataset(torch.utils.data.Dataset):
                 video.view(num_cameras, T_video, C, H, W)
             )  # [C,T,H,W] or [V,C,T,H,W], range [-1, 1]
 
+        if self.future_3d_supervision:
+            future_3d_rgb, future_3d_valid = _future_main_view(video, image_is_pad)
         episode_key = None
         if self.camera_intrinsics_warp is not None or self.eef_anchor_overlay is not None:
             resolved_sample_idx = int(sample.get("idx", sample_idx))
@@ -1923,6 +1950,9 @@ class RobotVideoDataset(torch.utils.data.Dataset):
                 action, reason, data.get("action_dim_valid")
             )
             data["bad_segment_action_loss_masked"] = bool(reason)
+        if self.future_3d_supervision:
+            data["future_3d_rgb"] = future_3d_rgb
+            data["future_3d_valid"] = future_3d_valid
         if self.goal_supervision:
             gidx = int(sample.get("idx", sample_idx))
             data["goal_image"] = self._episode_terminal_goal_image(gidx)
