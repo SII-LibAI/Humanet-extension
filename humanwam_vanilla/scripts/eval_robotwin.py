@@ -5,6 +5,7 @@ Run this script with the simulation environment's Python. A local subprocess use
 --policy-python to load the model; no network service or training data is needed.
 """
 import argparse
+from contextlib import contextmanager, nullcontext
 import hashlib
 import importlib
 import importlib.metadata
@@ -12,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import selectors
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -63,6 +65,30 @@ class PolicyProcess:
         self.selector.close()
 
 
+def head_camera_rgb(task):
+    return task.get_obs()["observation"]["head_camera"]["rgb"]
+
+
+@contextmanager
+def record_head_camera(task, path, fps, ffmpeg):
+    first_frame = head_camera_rgb(task)
+    height, width, _ = first_frame.shape
+    path.parent.mkdir(parents=True, exist_ok=True)
+    command = [
+        ffmpeg, "-hide_banner", "-loglevel", "error",
+        "-f", "rawvideo", "-pixel_format", "rgb24", "-video_size", f"{width}x{height}",
+        "-framerate", str(fps), "-i", "pipe:0", "-an", "-c:v", "libx264",
+        "-threads", "1", "-preset", "fast",
+        "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-pix_fmt", "yuv420p",
+        "-movflags", "+faststart", "-n", str(path),
+    ]
+    with subprocess.Popen(command, stdin=subprocess.PIPE) as encoder:
+        encoder.stdin.write(first_frame.tobytes())
+        yield encoder.stdin
+    if encoder.returncode:
+        raise subprocess.CalledProcessError(encoder.returncode, command)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--robotwin-root', type=Path, required=True)
@@ -77,6 +103,8 @@ def main():
     parser.add_argument('--episodes', type=int, default=7, help='Episodes in this shard (paper: 7,7,6,6,6,6,6,6)')
     parser.add_argument('--seed', type=int, default=0, help='Paper shard index, 0 through 7')
     parser.add_argument('--steps', type=int, default=10)
+    parser.add_argument('--save-video', action='store_true', help='Save each evaluated episode as a head-camera MP4')
+    parser.add_argument('--video-fps', type=int, default=15, help='Playback FPS for recorded action frames (default: 15)')
     parser.add_argument('--max-chunks', type=int, help='Diagnostic truncation; excluded from benchmark success rate')
     parser.add_argument('--replay-from', type=Path,
                         help='Diagnostic receipt replay; inherits phase, shard, denoising steps and instructions')
@@ -106,6 +134,11 @@ def main():
         parser.error('Specify a nonempty list of unique task identifiers')
     if args.episodes < 1 or args.steps < 1 or (args.max_chunks is not None and args.max_chunks < 1):
         parser.error('episodes, steps, and max-chunks must be positive')
+    if args.video_fps < 1:
+        parser.error('--video-fps must be positive')
+    ffmpeg = shutil.which('ffmpeg') if args.save_video else None
+    if args.save_video and ffmpeg is None:
+        parser.error('--save-video requires ffmpeg on PATH in the simulation environment')
     if not 0 <= args.seed <= 7:
         parser.error('seed must be a paper shard index from 0 through 7')
     root, output = args.robotwin_root.resolve(), args.output.resolve()
@@ -145,6 +178,7 @@ def main():
     report = dict(status='running', phase=args.phase, instruction_type='unseen', seed=args.seed,
                   episodes_per_task=args.episodes, steps=args.steps, replan_steps=24,
                   max_chunks=args.max_chunks, robotwin_root=str(root),
+                  video_fps=args.video_fps if args.save_video else None,
                   denoiser=os.environ['ROBOTWIN_RT_DENOISER'], tasks=[],
                   instruction_sampling='Historical Python random state is unseeded; actual instructions are recorded per episode',
                   benchmark_parity_verified=False)
@@ -247,38 +281,46 @@ def main():
                         task_report['stage'] = 'policy_rollout'
                         save()
                         start = time.monotonic()
-                        while task.take_action_cnt < task.step_lim and not task.eval_success:
-                            observation = task.get_obs()
-                            eef = observation['endpose']
-                            state = np.concatenate([np.asarray(eef['left_endpose']).reshape(-1),
-                                np.asarray(eef['left_gripper']).reshape(-1),
-                                np.asarray(eef['right_endpose']).reshape(-1),
-                                np.asarray(eef['right_gripper']).reshape(-1)])
-                            arrays = {k: observation['observation'][k]['rgb'] for k in
-                                      ('head_camera', 'left_camera', 'right_camera')}
-                            episode['camera_shapes'] = {k: list(v.shape) for k, v in arrays.items()}
-                            path = Path(temp) / 'observation.npz'
-                            np.savez(path, state=state, **arrays)
-                            reply = policy.request(dict(observation=str(path), instruction=instruction))
-                            actions = np.asarray(reply['actions'], dtype=np.float32)
-                            if actions.shape != (32, 16) or not np.isfinite(actions).all():
-                                raise ValueError('Invalid policy actions')
-                            if replay and episode['chunks'] == 0:
-                                artifact = output / f'{task_name}-seed{seed}-first-chunk.npz'
-                                np.savez(artifact, state=state, actions=actions, **arrays)
-                                episode['first_chunk_artifact'] = artifact.name
-                                episode['first_chunk_sha256'] = hashlib.sha256(artifact.read_bytes()).hexdigest()
-                            for action in actions[:24]:
-                                if task.eval_success or task.take_action_cnt >= task.step_lim:
+                        recorder = nullcontext()
+                        if args.save_video:
+                            video_path = output / 'videos' / task_name / f'seed_{seed}.mp4'
+                            episode['video'] = str(video_path.relative_to(output))
+                            recorder = record_head_camera(task, video_path, args.video_fps, ffmpeg)
+                        with recorder as video:
+                            while task.take_action_cnt < task.step_lim and not task.eval_success:
+                                observation = task.get_obs()
+                                eef = observation['endpose']
+                                state = np.concatenate([np.asarray(eef['left_endpose']).reshape(-1),
+                                    np.asarray(eef['left_gripper']).reshape(-1),
+                                    np.asarray(eef['right_endpose']).reshape(-1),
+                                    np.asarray(eef['right_gripper']).reshape(-1)])
+                                arrays = {k: observation['observation'][k]['rgb'] for k in
+                                          ('head_camera', 'left_camera', 'right_camera')}
+                                episode['camera_shapes'] = {k: list(v.shape) for k, v in arrays.items()}
+                                path = Path(temp) / 'observation.npz'
+                                np.savez(path, state=state, **arrays)
+                                reply = policy.request(dict(observation=str(path), instruction=instruction))
+                                actions = np.asarray(reply['actions'], dtype=np.float32)
+                                if actions.shape != (32, 16) or not np.isfinite(actions).all():
+                                    raise ValueError('Invalid policy actions')
+                                if replay and episode['chunks'] == 0:
+                                    artifact = output / f'{task_name}-seed{seed}-first-chunk.npz'
+                                    np.savez(artifact, state=state, actions=actions, **arrays)
+                                    episode['first_chunk_artifact'] = artifact.name
+                                    episode['first_chunk_sha256'] = hashlib.sha256(artifact.read_bytes()).hexdigest()
+                                for action in actions[:24]:
+                                    if task.eval_success or task.take_action_cnt >= task.step_lim:
+                                        break
+                                    task.take_action(action, action_type='ee')
+                                    if video is not None:
+                                        video.write(head_camera_rgb(task).tobytes())
+                                episode['chunks'] += 1
+                                episode['action_calls'] = int(task.take_action_cnt)
+                                save()
+                                print(f'{task_name} seed={seed} chunk={episode["chunks"]} actions={task.take_action_cnt} success={task.eval_success}', flush=True)
+                                if args.max_chunks and episode['chunks'] >= args.max_chunks:
+                                    episode['truncated'] = not bool(task.eval_success) and task.take_action_cnt < task.step_lim
                                     break
-                                task.take_action(action, action_type='ee')
-                            episode['chunks'] += 1
-                            episode['action_calls'] = int(task.take_action_cnt)
-                            save()
-                            print(f'{task_name} seed={seed} chunk={episode["chunks"]} actions={task.take_action_cnt} success={task.eval_success}', flush=True)
-                            if args.max_chunks and episode['chunks'] >= args.max_chunks:
-                                episode['truncated'] = not bool(task.eval_success) and task.take_action_cnt < task.step_lim
-                                break
                         episode.update(success=bool(task.eval_success), seconds=time.monotonic()-start,
                                        step_limit=int(task.step_lim))
                         task_report['episodes'].append(episode)

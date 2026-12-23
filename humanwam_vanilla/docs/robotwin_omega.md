@@ -11,8 +11,8 @@ bash scripts/setup_environment.sh train
 # 需要在本机评测时再装仿真环境
 bash scripts/setup_environment.sh sim
 
-export TRAIN_PY="$(cd .. && pwd)/.venv/train/bin/python"
-export SIM_PY="$(cd .. && pwd)/.venv/sim/bin/python"
+export TRAIN_PY="/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/HumanNet/.venv/train/bin/python"
+export SIM_PY="/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/HumanNet/.venv/sim/bin"
 export PYTHON_BIN="$TRAIN_PY"
 
 # Omega 只装进训练环境。使用 WSA1.5 固定的版本。

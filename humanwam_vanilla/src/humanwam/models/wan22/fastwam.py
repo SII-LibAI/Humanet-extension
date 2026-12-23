@@ -3192,11 +3192,12 @@ class FastWAM(torch.nn.Module):
                 for key, value in checkpoint_mot.items()
                 if key not in skipped_mot_keys
             }
+            incompatible = self.mot.load_state_dict(load_mot, strict=False)
             if getattr(self, "future_3d_enabled", False):
                 prefix = "mixtures.future_3d."
-                expected = set(self.mot.state_dict())
-                missing = expected - load_mot.keys()
-                unexpected = load_mot.keys() - expected
+                # Validate after Vanilla's hooks populate legacy action adapters.
+                missing = set(incompatible.missing_keys)
+                unexpected = set(incompatible.unexpected_keys)
                 has_student = any(key.startswith(prefix) for key in checkpoint_mot)
                 allowed = {key for key in missing if any(key.startswith(p) for p in mot_skip_prefixes)}
                 if not has_student:
@@ -3208,7 +3209,6 @@ class FastWAM(torch.nn.Module):
                     )
                 if not has_student:
                     logger.info("Initializing new Future3D weights from scratch; loading Vanilla video and action.")
-            self.mot.load_state_dict(load_mot, strict=False)
         elif getattr(self, "future_3d_enabled", False):
             raise ValueError("W0 Omega initialization requires a full Vanilla checkpoint with video and action MoT weights")
         elif "dit" in payload:
