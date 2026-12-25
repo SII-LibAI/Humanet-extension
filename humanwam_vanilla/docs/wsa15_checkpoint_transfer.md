@@ -10,19 +10,20 @@
 WSA1.5 的 Action I/O 有其自己的动作维度，目标使用 HumanWAM YAML 的动作维度来初始化。两个实验使用同一个目标配置和 `--seed` 时，动作 I/O、proprio 和 3D 学生的随机初始化相同。
 
 ~~~bash
+cd /inspire/hdd/global_user/zhangjianing-253108140206/Humanet-extension/humanwam_vanilla
 export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
-PYTHON_BIN=../.venv/train/bin/python
+PYTHON_BIN=/inspire/hdd/global_user/zhangjianing-253108140206/Humanet-extension/.venv/train/bin/python
 TARGET=configs/local/robotwin_omega_eef.yaml
-PRETRAIN=/实际路径/wsa15_pretrain/checkpoints/030000/pretrained_model
-ACTION_TRAINED=/实际路径/wsa15_action_training/checkpoints/010000/pretrained_model
+PRETRAIN=/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/InternVLA-A-series/outputs/wsa1_5_midtrain_from-humanwam/2026_12_15_16_59_59/checkpoints/010000/pretrained_model
+ACTION_TRAINED=/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/InternVLA-A-series/outputs/wsa1_5_midtrain_from-humanwam/2026_12_15_16_59_59/checkpoints/050000/pretrained_model
 
 "$PYTHON_BIN" scripts/convert_wsa15_checkpoint.py \
   --source "$PRETRAIN" --target-config "$TARGET" --mode video \
-  --seed 42 --output outputs/init/wsa15_video.pt
+  --seed 42 --output /inspire/hdd/global_user/zhangjianing-253108140206/dataset/model/humanet_checkpoints_from_wsa/wsa15_midtrain5w_init/pretrain.pt
 
 "$PYTHON_BIN" scripts/convert_wsa15_checkpoint.py \
   --source "$ACTION_TRAINED" --target-config "$TARGET" --mode video-action \
-  --seed 42 --output outputs/init/wsa15_video_action.pt
+  --seed 42 --output /inspire/hdd/global_user/zhangjianing-253108140206/dataset/model/humanet_checkpoints_from_wsa/wsa15_midtrain5w_init/midtrain.pt
 ~~~
 
 要单独比较 Action backbone 的作用，两条命令都使用同一个 `ACTION_TRAINED` 源，这样两个实验的 Video 权重也一样。只含 Video 的 Stage-1 checkpoint 可以用于 `video`。
