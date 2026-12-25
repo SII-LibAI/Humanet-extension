@@ -16,6 +16,8 @@ def main():
     parser.add_argument('--stats', type=Path, required=True)
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--steps', type=int, default=10)
+    parser.add_argument('--parallel-denoising', action=argparse.BooleanOptionalAction, default=None,
+                        help='Override model.parallel_denoising from the saved training config')
     args = parser.parse_args()
     response_stream = sys.stdout
 
@@ -33,6 +35,8 @@ def main():
         from omegaconf import OmegaConf
         torch.set_num_threads(1)
         cfg = load_config(args.config)
+        if args.parallel_denoising is not None:
+            cfg.model.parallel_denoising = args.parallel_denoising
         policy = RoboTwinPolicy(cfg, args.checkpoint, args.stats,
                                seed=args.seed, steps=args.steps)
         def digest(path):

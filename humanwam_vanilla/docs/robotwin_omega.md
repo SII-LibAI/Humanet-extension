@@ -200,3 +200,11 @@ ln -s "$RUN/dataset_stats.json" "$BUNDLE/dataset_stats.json"
 POLICY_PYTHON="$TRAIN_PY" SIM_PYTHON="$SIM_PY" \
   bash scripts/eval_robotwin.sh "$BUNDLE" clean "$RUN/eval_clean_$STEP"
 ~~~
+## 5. W0 IDM 实验开关
+
+| 配置 | 默认 | 实验行为 |
+|---|---|---|
+| `model.teacher_forcing` | `true` | `false` 时，原条件视频分支的未来帧对每个训练样本都加噪。训练掩码、当前观测和各项损失仍用原实现。 |
+| `model.parallel_denoising` | `false` | `true` 时，每轮用一次联合 MoT 前向推进视频和动作。启用的 3D query 每轮重新读取当前带噪视频，无独立去噪步骤。 |
+
+训练时在原命令末尾追加 `model.teacher_forcing=false` 即可做全带噪条件消融。直接调用 `scripts/eval_robotwin.py` 时，加 `--parallel-denoising` 或 `--no-parallel-denoising` 可以在同一 checkpoint 上切换评测模式。省略参数时沿用保存的模型配置。两个开关都使用默认值时，仍实例化原 `FastWAMIDM`。

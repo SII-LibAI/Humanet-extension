@@ -89,6 +89,8 @@ def create_fastwam(
     head_only_replay_decay_steps: int = 0,
     model_class: str | None = None,
     future_3d: DictConfig | dict | None = None,
+    teacher_forcing: bool = True,
+    parallel_denoising: bool = False,
 ):
     from .models.wan22.fastwam import FastWAM
 
@@ -97,6 +99,16 @@ def create_fastwam(
         implementation = get_class(model_class)
     else:
         implementation = FastWAM
+
+    if not teacher_forcing or parallel_denoising:
+        from .models.wan22.fastwam_idm import FastWAMIDM
+
+        if implementation is not FastWAMIDM or video_vae_layout != "robotwin_packed_multiview" or goal_enabled:
+            raise ValueError("IDM experiment switches require the packed W0 FastWAMIDM")
+        if parallel_denoising:
+            from .w0_idm_experiments import ParallelW0IDM
+
+            implementation = ParallelW0IDM
 
     if isinstance(video_dit_config, DictConfig):
         video_dit_config = OmegaConf.to_container(video_dit_config, resolve=True)
@@ -211,6 +223,8 @@ def create_fastwam(
         if not hasattr(model, "configure_future_3d"):
             raise ValueError("Future3D is supported by FastWAMIDM")
         model.configure_future_3d(**settings)
+    if not teacher_forcing:
+        model.video_cond_noise_prob = 1.0
     return model
 
 

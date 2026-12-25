@@ -103,6 +103,8 @@ def main():
     parser.add_argument('--episodes', type=int, default=7, help='Episodes in this shard (paper: 7,7,6,6,6,6,6,6)')
     parser.add_argument('--seed', type=int, default=0, help='Paper shard index, 0 through 7')
     parser.add_argument('--steps', type=int, default=10)
+    parser.add_argument('--parallel-denoising', action=argparse.BooleanOptionalAction, default=None,
+                        help='Override model.parallel_denoising from the saved training config')
     parser.add_argument('--save-video', action='store_true', help='Save each evaluated episode as a head-camera MP4')
     parser.add_argument('--video-fps', type=int, default=15, help='Playback FPS for recorded action frames (default: 15)')
     parser.add_argument('--max-chunks', type=int, help='Diagnostic truncation; excluded from benchmark success rate')
@@ -147,6 +149,8 @@ def main():
     command = [str(args.policy_python.absolute()), '-u', str(Path(__file__).with_name('robotwin_policy_worker.py')),
                '--config', str(args.config.resolve()), '--checkpoint', str(args.checkpoint.resolve()),
                '--stats', str(args.stats.resolve()), '--seed', str(args.seed), '--steps', str(args.steps)]
+    if args.parallel_denoising is not None:
+        command.append('--parallel-denoising' if args.parallel_denoising else '--no-parallel-denoising')
     icd = Path('/etc/vulkan/icd.d/nvidia_icd.json')
     if icd.is_file():
         os.environ.setdefault('VK_ICD_FILENAMES', str(icd))
