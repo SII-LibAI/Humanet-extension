@@ -19,7 +19,7 @@ import sys
 import tempfile
 import time
 
-from robotwin_protocol import SeedRetries
+from robotwin_protocol import SeedRetries, embodiment_overrides
 from robotwin_replay import load_replay, verify_replay_policy
 
 
@@ -100,6 +100,8 @@ def main():
     task_selection.add_argument('--tasks', nargs='+')
     task_selection.add_argument('--task-file', type=Path, help='One task name per line; # comments allowed')
     parser.add_argument('--phase', choices=['clean', 'random'], default='clean')
+    parser.add_argument('--embodiment', nargs='+', metavar='ROBOT',
+                        help='Override task embodiment with NAME or LEFT RIGHT DISTANCE')
     parser.add_argument('--episodes', type=int, default=7, help='Episodes in this shard (paper: 7,7,6,6,6,6,6,6)')
     parser.add_argument('--seed', type=int, default=0, help='Paper shard index, 0 through 7')
     parser.add_argument('--steps', type=int, default=10)
@@ -166,14 +168,9 @@ def main():
     phase_name = 'demo_clean' if args.phase == 'clean' else 'demo_randomized'
     config = yaml.safe_load((root / 'task_config' / (phase_name + '.yml')).read_text())
     embodiments = yaml.safe_load((root / 'task_config/_embodiment_config.yml').read_text())
-    if len(config['embodiment']) != 1:
-        raise ValueError('Expected one dual-arm embodiment')
-    embodiment = config['embodiment'][0]
-    robot_path = (root / embodiments[embodiment]['file_path']).resolve()
-    robot_cfg = yaml.safe_load((robot_path / 'config.yml').read_text())
-    config.update(task_config=phase_name, left_robot_file=str(robot_path), right_robot_file=str(robot_path),
-                  left_embodiment_config=robot_cfg, right_embodiment_config=robot_cfg,
-                  dual_arm_embodied=True, embodiment_name=embodiment, save_data=False,
+    selection = args.embodiment if args.embodiment is not None else config['embodiment']
+    config.update(embodiment_overrides(root, embodiments, selection))
+    config.update(task_config=phase_name, save_data=False,
                   need_plan=True, eval_mode=True, render_freq=0, eval_video_log=False,
                   eval_video_save_dir=None)
     cameras = yaml.safe_load((root / 'task_config/_camera_config.yml').read_text())

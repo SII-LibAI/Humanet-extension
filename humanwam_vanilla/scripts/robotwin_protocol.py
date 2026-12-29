@@ -1,4 +1,33 @@
-"""Seed-failure classification used by the frozen RoboTwin paper evaluator."""
+"""Task and seed handling for the RoboTwin evaluator."""
+import math
+
+
+def embodiment_overrides(root, embodiment_types, selection):
+    import yaml
+
+    if len(selection) == 1:
+        left = right = selection[0]
+        overrides = dict(dual_arm_embodied=True, embodiment_name=left)
+        embodiment = [left]
+    elif len(selection) == 3:
+        left, right, interval = selection
+        distance = float(interval)
+        if not math.isfinite(distance) or distance <= 0:
+            raise ValueError("Embodiment distance must be finite and positive")
+        overrides = dict(dual_arm_embodied=False, embodiment_dis=distance,
+                         embodiment_name=f"{left}+{right}")
+        embodiment = [left, right, distance]
+    else:
+        raise ValueError("Expected one dual-arm embodiment or LEFT RIGHT DISTANCE")
+
+    overrides["embodiment"] = embodiment
+    for side, name in (("left", left), ("right", right)):
+        if name not in embodiment_types:
+            raise ValueError(f"Unknown RoboTwin embodiment {name!r}")
+        folder = (root / embodiment_types[name]["file_path"]).resolve()
+        overrides[f"{side}_robot_file"] = str(folder)
+        overrides[f"{side}_embodiment_config"] = yaml.safe_load((folder / "config.yml").read_text())
+    return overrides
 
 
 class SeedRetries:

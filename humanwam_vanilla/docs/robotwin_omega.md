@@ -208,3 +208,37 @@ POLICY_PYTHON="$TRAIN_PY" SIM_PYTHON="$SIM_PY" \
 | `model.parallel_denoising` | `false` | `true` 时，每轮用一次联合 MoT 前向推进视频和动作。启用的 3D query 每轮重新读取当前带噪视频，无独立去噪步骤。 |
 
 训练时在原命令末尾追加 `model.teacher_forcing=false` 即可做全带噪条件消融。直接调用 `scripts/eval_robotwin.py` 时，加 `--parallel-denoising` 或 `--no-parallel-denoising` 可以在同一 checkpoint 上切换评测模式。省略参数时沿用保存的模型配置。两个开关都使用默认值时，仍实例化原 `FastWAMIDM`。
+
+## 双 ARX5 目标统计量评测
+
+从 `humanwam_vanilla/` 执行。ARX5 repo 列表每行写一个 LeRobotV3 子数据集目录，相对路径以列表文件所在目录为基准。统计基于独立的 ARX5 demonstrations，沿用 Aloha run 的 EEF 坐标变换、动作窗口和统计加权。两套数据的 EEF 语义和头部相机外参应一致。
+
+~~~bash
+RUN=/实际路径/Aloha训练输出
+STEP=step_020000
+ARX5_REPOS=/实际路径/arx5_repo_list.txt
+ARX5_STATS_DIR="$PWD/runs/arx5-calibration"
+POLICY_PYTHON=../.venv/train/bin/python
+
+"$POLICY_PYTHON" scripts/compute_robotwin_norm_stats.py \
+  --config "$RUN/config.yaml" \
+  --repo-list "$ARX5_REPOS" \
+  --output-dir "$ARX5_STATS_DIR"
+~~~
+
+如果数据列名不同，可给统计命令加 `--state-key` 和 `--action-key`。两列仍需是相同语义的 EEF16。输出目录需为新目录，统计过程使用 CPU，无需模型权重或文本缓存。
+
+评测前激活 RoboTwin 仿真环境，设好 `ROBOTWIN_ROOT` 和原评测所需的 Wan 本地缓存变量。`--embodiment` 需要当前 RoboTwin 安装的本体表中存在 `ARX-X5`，并且可访问其资产。
+
+~~~bash
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
+CUDA_VISIBLE_DEVICES=0 python scripts/eval_robotwin.py \
+  --robotwin-root "$ROBOTWIN_ROOT" --policy-python "$POLICY_PYTHON" \
+  --config "$RUN/config.yaml" --checkpoint "$RUN/checkpoints/weights/$STEP.pt" \
+  --embodiment ARX-X5 ARX-X5 0.6 \
+  --stats "$ARX5_STATS_DIR/dataset_stats.json" \
+  --phase clean --tasks adjust_bottle --episodes 1 --seed 0 \
+  --output "$ARX5_STATS_DIR/eval_adjust_bottle"
+~~~
+
+多卡评测时，每个分片传相同的 `--embodiment ARX-X5 ARX-X5 0.6` 和目标 stats，保留原来的分片种子与单独的输出目录。
