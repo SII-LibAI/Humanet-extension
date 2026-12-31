@@ -102,7 +102,8 @@ def main():
     parser.add_argument('--phase', choices=['clean', 'random'], default='clean')
     parser.add_argument('--embodiment', nargs='+', metavar='ROBOT',
                         help='Override task embodiment with NAME or LEFT RIGHT DISTANCE')
-    parser.add_argument('--episodes', type=int, default=7, help='Episodes in this shard (paper: 7,7,6,6,6,6,6,6)')
+    parser.add_argument('--episodes', type=int, help='Per-task cap with --goal-cache, otherwise default 7')
+    parser.add_argument('--goal-cache', type=Path, help='Extracted official goal_cache directory')
     parser.add_argument('--seed', type=int, default=0, help='Paper shard index, 0 through 7')
     parser.add_argument('--steps', type=int, default=10)
     parser.add_argument('--parallel-denoising', action=argparse.BooleanOptionalAction, default=None,
@@ -117,6 +118,10 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
     replay = None
+    if args.goal_cache and (args.replay_from or args.embodiment):
+        parser.error('--goal-cache uses the cached Aloha cases and cannot be combined with replay or embodiment overrides')
+    if args.episodes is None and not args.goal_cache:
+        args.episodes = 7
     if args.replay_from:
         if not args.replay_task or args.tasks or args.task_file:
             parser.error('--replay-from requires --replay-task and cannot be combined with --tasks/--task-file')
@@ -136,7 +141,8 @@ def main():
         args.tasks = ['beat_block_hammer']
     if not args.tasks or len(set(args.tasks)) != len(args.tasks) or not all(name.isidentifier() for name in args.tasks):
         parser.error('Specify a nonempty list of unique task identifiers')
-    if args.episodes < 1 or args.steps < 1 or (args.max_chunks is not None and args.max_chunks < 1):
+    if ((args.episodes is not None and args.episodes < 1) or args.steps < 1
+            or (args.max_chunks is not None and args.max_chunks < 1)):
         parser.error('episodes, steps, and max-chunks must be positive')
     if args.video_fps < 1:
         parser.error('--video-fps must be positive')
@@ -145,6 +151,14 @@ def main():
         parser.error('--save-video requires ffmpeg on PATH in the simulation environment')
     if not 0 <= args.seed <= 7:
         parser.error('seed must be a paper shard index from 0 through 7')
+    phase_name = 'demo_clean' if args.phase == 'clean' else 'demo_randomized'
+    goals = None
+    if args.goal_cache:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+        from humanwam.robotwin_goal_cache import EvalGoalCache
+
+        goals = EvalGoalCache(args.goal_cache)
+        goal_cases = {name: goals.select(phase_name, name, args.seed, args.episodes) for name in args.tasks}
     root, output = args.robotwin_root.resolve(), args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     # Resolving a venv's python symlink would accidentally run the system Python.
@@ -153,6 +167,8 @@ def main():
                '--stats', str(args.stats.resolve()), '--seed', str(args.seed), '--steps', str(args.steps)]
     if args.parallel_denoising is not None:
         command.append('--parallel-denoising' if args.parallel_denoising else '--no-parallel-denoising')
+    if goals is not None:
+        command.append('--goal-conditioning')
     icd = Path('/etc/vulkan/icd.d/nvidia_icd.json')
     if icd.is_file():
         os.environ.setdefault('VK_ICD_FILENAMES', str(icd))
@@ -165,10 +181,13 @@ def main():
     from generate_episode_instructions import generate_episode_descriptions
     from envs.utils.create_actor import UnStableError
 
-    phase_name = 'demo_clean' if args.phase == 'clean' else 'demo_randomized'
     config = yaml.safe_load((root / 'task_config' / (phase_name + '.yml')).read_text())
     embodiments = yaml.safe_load((root / 'task_config/_embodiment_config.yml').read_text())
     selection = args.embodiment if args.embodiment is not None else config['embodiment']
+    if goals is not None:
+        if selection != ['aloha-agilex']:
+            raise ValueError(f'The official goal cache requires the Aloha embodiment, got {selection}')
+        config['data_type'].update(rgb=True, endpose=True, qpos=True)
     config.update(embodiment_overrides(root, embodiments, selection))
     config.update(task_config=phase_name, save_data=False,
                   need_plan=True, eval_mode=True, render_freq=0, eval_video_log=False,
@@ -183,6 +202,11 @@ def main():
                   denoiser=os.environ['ROBOTWIN_RT_DENOISER'], tasks=[],
                   instruction_sampling='Historical Python random state is unseeded; actual instructions are recorded per episode',
                   benchmark_parity_verified=False)
+    if goals is not None:
+        report.update(goal_cache_manifest_sha256=goals.manifest_sha256,
+                      episodes_per_task=len(next(iter(goal_cases.values()))),
+                      instruction_type='seen' if args.phase == 'clean' else 'unseen',
+                      instruction_sampling='Official goal cache instructions and fixed seeds')
     if replay:
         report['replay'] = replay
         report['instruction_sampling'] = 'Exact instruction strings from the replay source receipt'
@@ -223,61 +247,80 @@ def main():
                 task = getattr(importlib.import_module('envs.' + task_name), task_name)()
                 task_report = dict(task=task_name, episodes=[], skipped_seeds=[])
                 report['tasks'].append(task_report)
-                retries = SeedRetries(args.episodes, UnStableError)
+                fixed_cases = goal_cases[task_name] if goals is not None else None
+                count = len(fixed_cases) if fixed_cases is not None else args.episodes
+                retries = SeedRetries(count, UnStableError) if fixed_cases is None else None
                 seed = 100000 * (1 + args.seed)
                 try:
-                    while len(task_report['episodes']) < args.episodes:
+                    while len(task_report['episodes']) < count:
                         now_id = len(task_report['episodes'])
-                        if replay:
-                            selected = replay['episodes'][now_id]
-                            seed, now_id = selected['seed'], selected['original_episode_index']
-                        task_report.update(stage='expert_check', candidate_seed=seed)
-                        save()
-                        try:
+                        initial_observation = None
+                        if fixed_cases is not None:
+                            case = fixed_cases[now_id]
+                            seed = case['seed']
+                            task_report.update(stage='goal_scene_check', candidate_seed=seed)
+                            save()
                             task.setup_demo(now_ep_num=now_id, seed=seed, is_test=True, **config)
-                            info = task.play_once()
-                            task.close_env()
-                            valid = bool(task.plan_success and task.check_success())
-                        except Exception as exc:
+                            initial_observation = task.get_obs()
+                            goal_rgb = goals.checked_goal(case, initial_observation)
+                            goal_file = Path(temp) / 'goal.npy'
+                            np.save(goal_file, goal_rgb, allow_pickle=False)
+                            instruction = case['official_instruction']
+                            reset = dict(reset=True, goal_image=str(goal_file))
+                        else:
+                            reset = dict(reset=True)
                             if replay:
-                                raise RuntimeError(f'Replay expert check failed at fixed seed {seed}; no seed substitution') from exc
-                            if not retries.retry(exc, 'expert'):
-                                raise
-                            task.close_env()
-                            task_report['skipped_seeds'].append(dict(seed=seed, stage='expert', error=f'{type(exc).__name__}: {exc}'))
-                            seed += 1
+                                selected = replay['episodes'][now_id]
+                                seed, now_id = selected['seed'], selected['original_episode_index']
+                            task_report.update(stage='expert_check', candidate_seed=seed)
                             save()
-                            continue
-                        if not valid:
+                            try:
+                                task.setup_demo(now_ep_num=now_id, seed=seed, is_test=True, **config)
+                                info = task.play_once()
+                                task.close_env()
+                                valid = bool(task.plan_success and task.check_success())
+                            except Exception as exc:
+                                if replay:
+                                    raise RuntimeError(f'Replay expert check failed at fixed seed {seed}; no seed substitution') from exc
+                                if not retries.retry(exc, 'expert'):
+                                    raise
+                                task.close_env()
+                                task_report['skipped_seeds'].append(dict(seed=seed, stage='expert', error=f'{type(exc).__name__}: {exc}'))
+                                seed += 1
+                                save()
+                                continue
+                            if not valid:
+                                if replay:
+                                    raise RuntimeError(f'Replay expert rejected fixed seed {seed}; no seed substitution')
+                                task_report['skipped_seeds'].append(dict(seed=seed, error='expert_failed'))
+                                seed += 1
+                                save()
+                                continue
+                            try:
+                                task.setup_demo(now_ep_num=now_id, seed=seed, is_test=True, **config)
+                            except Exception as exc:
+                                if replay:
+                                    raise RuntimeError(f'Replay policy setup failed at fixed seed {seed}; no seed substitution') from exc
+                                if not retries.retry(exc, 'policy_setup'):
+                                    raise
+                                task.close_env()
+                                task_report['skipped_seeds'].append(dict(seed=seed, stage='policy_setup', error=f'{type(exc).__name__}: {exc}'))
+                                seed += 1
+                                save()
+                                continue
+                            if replay and int(task.step_lim) != selected['step_limit']:
+                                raise RuntimeError('Replay task horizon differs from its source episode')
+                            descriptions = generate_episode_descriptions(task_name, [info['info']],
+                                replay['description_count'] if replay else args.episodes)
+                            instruction = str(np.random.choice(descriptions[0]['unseen']))
                             if replay:
-                                raise RuntimeError(f'Replay expert rejected fixed seed {seed}; no seed substitution')
-                            task_report['skipped_seeds'].append(dict(seed=seed, error='expert_failed'))
-                            seed += 1
-                            save()
-                            continue
-                        try:
-                            task.setup_demo(now_ep_num=now_id, seed=seed, is_test=True, **config)
-                        except Exception as exc:
-                            if replay:
-                                raise RuntimeError(f'Replay policy setup failed at fixed seed {seed}; no seed substitution') from exc
-                            if not retries.retry(exc, 'policy_setup'):
-                                raise
-                            task.close_env()
-                            task_report['skipped_seeds'].append(dict(seed=seed, stage='policy_setup', error=f'{type(exc).__name__}: {exc}'))
-                            seed += 1
-                            save()
-                            continue
-                        if replay and int(task.step_lim) != selected['step_limit']:
-                            raise RuntimeError('Replay task horizon differs from its source episode')
-                        descriptions = generate_episode_descriptions(task_name, [info['info']],
-                            replay['description_count'] if replay else args.episodes)
-                        instruction = str(np.random.choice(descriptions[0]['unseen']))
-                        if replay:
-                            instruction = selected['instruction']
+                                instruction = selected['instruction']
                         task.set_instruction(instruction=instruction)
-                        policy.request(dict(reset=True))
+                        policy.request(reset)
                         episode = dict(seed=seed, instruction=instruction, chunks=0, action_calls=0,
                                        success=False, truncated=False)
+                        if fixed_cases is not None:
+                            episode.update(goal_case=case['case_id'], goal_sha256=case['goal_sha256'])
                         report['active_episode'] = episode
                         task_report['stage'] = 'policy_rollout'
                         save()
@@ -289,7 +332,8 @@ def main():
                             recorder = record_head_camera(task, video_path, args.video_fps, ffmpeg)
                         with recorder as video:
                             while task.take_action_cnt < task.step_lim and not task.eval_success:
-                                observation = task.get_obs()
+                                observation = initial_observation if initial_observation is not None else task.get_obs()
+                                initial_observation = None
                                 eef = observation['endpose']
                                 state = np.concatenate([np.asarray(eef['left_endpose']).reshape(-1),
                                     np.asarray(eef['left_gripper']).reshape(-1),

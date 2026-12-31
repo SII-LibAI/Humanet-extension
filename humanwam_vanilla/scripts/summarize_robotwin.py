@@ -8,7 +8,7 @@ from pathlib import Path
 SHARD_EPISODES = (7, 7, 6, 6, 6, 6, 6, 6)
 
 
-def summarize(paths, task_names):
+def summarize(paths, task_names, goal_cache=None):
     cells, excluded, fingerprints = {}, [], set()
     phase_settings = {'clean': set(), 'random': set()}
     for path in sorted(set(Path(p).resolve() for p in paths)):
@@ -23,9 +23,21 @@ def summarize(paths, task_names):
         if type(shard) is not int or not 0 <= shard < 8 or phase not in ('clean', 'random'):
             raise ValueError(f'Invalid phase/shard: {path}')
         expected = SHARD_EPISODES[shard]
+        cache_id = report.get('goal_cache_manifest_sha256')
+        instruction_type = 'unseen'
+        if goal_cache is not None:
+            if cache_id != goal_cache.manifest_sha256:
+                raise ValueError(f'Wrong goal cache for {path}')
+            expected = len(range(shard, 100, 8))
+            instruction_type = 'seen' if phase == 'clean' else 'unseen'
+            if report.get('episodes_per_task') < expected:
+                excluded.append(dict(path=str(path), reason='goal cache smoke test'))
+                continue
+        elif cache_id is not None:
+            raise ValueError('Use --goal-cache to summarize fixed goal cases')
         if (report.get('episodes_per_task') != expected or report.get('steps') != 10
-                or report.get('replan_steps') != 24 or report.get('instruction_type') != 'unseen'):
-            raise ValueError(f'Non-paper evaluation protocol: {path}')
+                or report.get('replan_steps') != 24 or report.get('instruction_type') != instruction_type):
+            raise ValueError(f'Unexpected evaluation protocol: {path}')
         policy = report.get('policy')
         if not policy:
             excluded.append(dict(path=str(path), reason='policy not initialized'))
@@ -54,8 +66,17 @@ def summarize(paths, task_names):
             if len(episodes) != expected:
                 raise ValueError(f'Too many episodes for {name}: {path}')
             seeds = [e['seed'] for e in episodes]
-            if len(set(seeds)) != expected or min(seeds) < 100000 * (1 + shard):
-                raise ValueError(f'Invalid or repeated scene seeds for {name}: {path}')
+            if goal_cache is None:
+                if len(set(seeds)) != expected or min(seeds) < 100000 * (1 + shard):
+                    raise ValueError(f'Invalid or repeated scene seeds for {name}: {path}')
+            else:
+                phase_name = 'demo_clean' if phase == 'clean' else 'demo_randomized'
+                cases = goal_cache.select(phase_name, name, shard)
+                for episode, case in zip(episodes, cases, strict=True):
+                    if (episode['seed'], episode['instruction'], episode.get('goal_case'), episode.get('goal_sha256')) != (
+                        case['seed'], case['official_instruction'], case['case_id'], case['goal_sha256'],
+                    ):
+                        raise ValueError(f'Goal case identity mismatch for {name}: {path}')
             for episode in episodes:
                 if (episode.get('truncated') is not False or type(episode.get('success')) is not bool
                         or not episode.get('instruction') or episode.get('action_calls', 0) <= 0
@@ -80,6 +101,7 @@ def summarize(paths, task_names):
     if any(len(settings) > 1 for settings in phase_settings.values()):
         raise ValueError('Results mix simulator settings within a phase')
     phases, missing = {}, []
+    episodes_per_task = 100 if goal_cache is not None else 50
     for phase in ('clean', 'random'):
         rows = []
         for name in task_names:
@@ -92,11 +114,11 @@ def summarize(paths, task_names):
                     present.append(cell)
             successes = sum(c['successes'] for c in present)
             episodes = sum(c['episodes'] for c in present)
-            rows.append(dict(task=name, successes=successes, episodes=episodes, expected_episodes=50,
-                             success_rate_pct=100 * successes / episodes if episodes == 50 else None))
+            rows.append(dict(task=name, successes=successes, episodes=episodes, expected_episodes=episodes_per_task,
+                             success_rate_pct=100 * successes / episodes if episodes == episodes_per_task else None))
         successes = sum(r['successes'] for r in rows)
         episodes = sum(r['episodes'] for r in rows)
-        expected = 50 * len(task_names)
+        expected = episodes_per_task * len(task_names)
         phases[phase] = dict(successes=successes, episodes=episodes, expected_episodes=expected,
                              success_rate_pct=100 * successes / episodes if episodes == expected else None,
                              tasks=rows)
@@ -115,6 +137,7 @@ def main():
     parser.add_argument('--task-file', type=Path,
                         default=Path(__file__).resolve().parents[1] / 'evaluation/robotwin/tasks-50.txt')
     parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument('--goal-cache', type=Path, help='Verify the fixed official goal cases in the results')
     args = parser.parse_args()
     names = [line.split('#', 1)[0].strip() for line in args.task_file.read_text().splitlines()]
     names = [name for name in names if name]
@@ -129,7 +152,15 @@ def main():
         parser.error('No result.json files found')
     if args.output.resolve() in {path.resolve() for path in paths}:
         parser.error('Output must not overwrite an input result')
-    result = summarize(paths, names)
+    goal_cache = None
+    if args.goal_cache:
+        import sys
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+        from humanwam.robotwin_goal_cache import EvalGoalCache
+
+        goal_cache = EvalGoalCache(args.goal_cache)
+    result = summarize(paths, names, goal_cache=goal_cache)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2) + '\n')
     print(json.dumps(dict(coverage_complete=result['coverage_complete'],

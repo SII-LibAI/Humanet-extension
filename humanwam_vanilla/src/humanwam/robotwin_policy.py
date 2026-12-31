@@ -68,8 +68,14 @@ class RoboTwinPolicy:
         self.processor = instantiate(cfg.data.train.processor).eval()
         self.processor.set_normalizer_from_stats(load_dataset_stats_from_json(str(stats)))
 
-    def reset(self):
+    def reset(self, goal_image=None):
         self.chunk_index = 0
+        if getattr(self.model, "goal_image_conditioning", False):
+            from .w0_goal_conditioning import resize_goal_image
+
+            if goal_image is None:
+                raise ValueError("Goal-enabled policy reset requires an RGB goal image")
+            self.goal_image = resize_goal_image(goal_image, self.model.robotwin_packed_head_size)
 
     def prepare_images(self, cameras):
         return prepare_images(cameras, device=self.device, dtype=self.dtype)
@@ -83,12 +89,13 @@ class RoboTwinPolicy:
         anchor = batch['state']['default'].clone()
         proprio = self.processor.normalizer.normalizers['state']['default'].forward(anchor)
         image = self.prepare_images(cameras)
+        goal = {'goal_image': self.goal_image} if getattr(self.model, "goal_image_conditioning", False) else {}
         result = self.model.infer_action(
             prompt=DEFAULT_PROMPT.format(task=str(instruction)), input_image=image,
             proprio=proprio.to(device=self.device, dtype=self.dtype),
             action_horizon=32, num_video_frames=9, num_inference_steps=self.steps,
             sigma_shift=None, seed=self.seed + self.chunk_index, rand_device='cpu',
-            text_cfg_scale=1.0, tiled=False)
+            text_cfg_scale=1.0, tiled=False, **goal)
         action = self.processor.normalizer.normalizers['action']['default'].backward(
             result['action'].float().unsqueeze(0))
         batch = {'action': {'default': action}, 'state': {'default': anchor}}

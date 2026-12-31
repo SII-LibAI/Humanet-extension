@@ -1279,7 +1279,11 @@ class Wan22Trainer:
         model.eval()
         rng = torch.Generator(device="cpu").manual_seed(self.global_step + self.accelerator.process_index)
         eval_index = torch.randint(0, len(self.val_dataset), (1,), generator=rng).item()
-        sample = self._to_batched_eval_sample(self.val_dataset[eval_index])
+        raw_sample = self.val_dataset[eval_index]
+        sample = self._to_batched_eval_sample(raw_sample)
+        if getattr(model, "goal_image_conditioning", False) and "future_3d_rgb" in raw_sample:
+            for key in ("future_3d_rgb", "future_3d_valid"):
+                sample[key] = raw_sample[key].unsqueeze(0)
 
         # 1. training loss
         with self.accelerator.autocast():
@@ -1326,6 +1330,8 @@ class Wan22Trainer:
         else:
             infer_kwargs["prompt"] = prompt
 
+        if getattr(model, "goal_image_conditioning", False):
+            infer_kwargs["goal_image"] = sample["goal_image"]
         pred = model.infer(
             **infer_kwargs,
         )

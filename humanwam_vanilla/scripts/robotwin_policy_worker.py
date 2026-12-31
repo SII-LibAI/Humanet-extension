@@ -18,6 +18,7 @@ def main():
     parser.add_argument('--steps', type=int, default=10)
     parser.add_argument('--parallel-denoising', action=argparse.BooleanOptionalAction, default=None,
                         help='Override model.parallel_denoising from the saved training config')
+    parser.add_argument('--goal-conditioning', action='store_true')
     args = parser.parse_args()
     response_stream = sys.stdout
 
@@ -37,6 +38,8 @@ def main():
         cfg = load_config(args.config)
         if args.parallel_denoising is not None:
             cfg.model.parallel_denoising = args.parallel_denoising
+        if bool(cfg.model.get("goal_image_conditioning", False)) != args.goal_conditioning:
+            raise ValueError("The eval goal cache and model.goal_image_conditioning must be enabled together")
         policy = RoboTwinPolicy(cfg, args.checkpoint, args.stats,
                                seed=args.seed, steps=args.steps)
         def digest(path):
@@ -62,7 +65,10 @@ def main():
         for line in sys.stdin:
             request = json.loads(line)
             if request.get('reset'):
-                policy.reset()
+                if args.goal_conditioning:
+                    policy.reset(goal_image=np.load(request['goal_image'], allow_pickle=False))
+                else:
+                    policy.reset()
                 respond(dict(reset=True))
                 continue
             with np.load(request['observation'], allow_pickle=False) as arrays:

@@ -91,6 +91,7 @@ def create_fastwam(
     future_3d: DictConfig | dict | None = None,
     teacher_forcing: bool = True,
     parallel_denoising: bool = False,
+    goal_image_conditioning: bool = False,
 ):
     from .models.wan22.fastwam import FastWAM
 
@@ -100,12 +101,16 @@ def create_fastwam(
     else:
         implementation = FastWAM
 
-    if not teacher_forcing or parallel_denoising:
+    if not teacher_forcing or parallel_denoising or goal_image_conditioning:
         from .models.wan22.fastwam_idm import FastWAMIDM
 
         if implementation is not FastWAMIDM or video_vae_layout != "robotwin_packed_multiview" or goal_enabled:
             raise ValueError("IDM experiment switches require the packed W0 FastWAMIDM")
-        if parallel_denoising:
+        if goal_image_conditioning:
+            from .w0_goal_conditioning import GoalParallelW0IDM, GoalW0IDM
+
+            implementation = GoalParallelW0IDM if parallel_denoising else GoalW0IDM
+        elif parallel_denoising:
             from .w0_idm_experiments import ParallelW0IDM
 
             implementation = ParallelW0IDM
@@ -228,9 +233,14 @@ def create_fastwam(
     return model
 
 
-def build_datasets(data_cfg: DictConfig, *, future_3d_supervision=False):
+def build_datasets(data_cfg: DictConfig, *, future_3d_supervision=False, goal_head_size=None):
     extra = {"future_3d_supervision": True} if future_3d_supervision else {}
-    train_ds = instantiate(data_cfg.train, **extra)
+    if goal_head_size is not None:
+        extra.update(_target_="humanwam.w0_goal_dataset.GoalRobotVideoDataset",
+                     goal_head_size=goal_head_size)
+        train_ds = instantiate(data_cfg.train, train_goal_cache=data_cfg.get("train_goal_cache"), **extra)
+    else:
+        train_ds = instantiate(data_cfg.train, **extra)
     if data_cfg.get("val") is None:
         val_ds = train_ds
     else:
@@ -322,6 +332,7 @@ def run_training(cfg: DictConfig):
     model = instantiate(cfg.model, model_dtype=model_dtype, device=model_device)
     train_ds, val_ds = build_datasets(
         cfg.data, future_3d_supervision=getattr(model, "future_3d_enabled", False) and model.lambda_3d > 0,
+        goal_head_size=model.robotwin_packed_head_size if getattr(model, "goal_image_conditioning", False) else None,
     )
     train_ds = _maybe_wrap_video_augmentation(cfg, train_ds)
 
