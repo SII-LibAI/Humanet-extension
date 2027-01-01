@@ -64,10 +64,10 @@ class TrainGoalCache(_Cache):
             raise ValueError(f"No official training goal task for {path}")
         return path.parent.name
 
-    def entry(self, task, episode, instruction):
+    def entry(self, task, episode, instruction=None):
         key = (task, episode)
         row = self.entries.get(key)
-        if row is None or row["instruction"] != instruction:
+        if row is None or (instruction is not None and row["instruction"] != instruction):
             raise ValueError(f"Missing training goal or instruction mismatch for {task}/episode_{episode:06d}")
         return row
 

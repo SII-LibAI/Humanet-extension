@@ -1,0 +1,72 @@
+window:
+  num_frames: 33
+  video_stride: 4
+
+# Paths are absolute or relative to this YAML file. A parent path discovers
+# independent directories containing meta/info.json. Enable only present roots.
+# Ego retarget presets use WSA15 activity cropping; use fields.idle_filter to
+# override thresholds. Motion is mapped only by the egopro preset.
+sources:
+  - id: egopro
+    enabled: false
+    roots: /inspire/qb-ilm/project/embodied-basic-model/zhangjianing-253108140206/HUMANDATASET/egosuite_v3/egopro
+    fields:
+      # Optional overrides, with null for a deliberately absent wrist.
+      camera: observation.images.head_left
+      wrist_cameras:
+        left: observation.images.left_wrist
+        right: observation.images.right_wrist
+  - id: egopro-body
+    enabled: false
+    roots: /inspire/qb-ilm/project/embodied-basic-model/zhangjianing-253108140206/HUMANDATASET/egosuite_v3/egopro-body
+  - id: egostand
+    enabled: false
+    roots: /inspire/qb-ilm/project/embodied-basic-model/zhangjianing-253108140206/HUMANDATASET/egosuite_v3/egostand
+  - id: egostand-body
+    enabled: false
+    roots: /inspire/qb-ilm/project/embodied-basic-model/zhangjianing-253108140206/HUMANDATASET/egosuite_v3/egostand-body
+  - id: egodex
+    enabled: false
+    roots: 
+  - id: agibot-g2a
+    preset: g2a
+    enabled: false
+    roots: /inspire/qb-ilm/project/embodied-basic-model/zhangjianing-253108140206/DATASET/Agibot_2026_Lerobotv3/ImitationLearning
+  - id: agibot-a2d
+    preset: a2d
+    enabled: false
+    roots: /inspire/qb-ilm/project/embodied-basic-model/zhangjianing-253108140206/DATASET/Agibotv3.0
+  - id: interndata-a1
+    enabled: false
+    # The Joint preset dispatches per meta/info.json robot_type and keeps each
+    # embodiment in its own statistics file. Point at the whole v3 release.
+    roots: /data/InternData-A1-v30
+  # Enable only one control contract per root in a manifest.
+  - id: interndata-a1-eef
+    enabled: false
+    roots: /data/InternData-A1-v30/articulation_tasks/split_aloha
+    fields:
+      camera_pose:
+        columns: [head_camera_to_robot_extrinsics]
+        order: wxyz
+        axes: opencv
+  - id: hunyuan
+    preset: hunyuan-retarget
+    enabled: false
+    roots: /inspire/qb-ilm/project/embodied-basic-model/zhangjianing-253108140206/HUMANDATASET/Hunyuan-Lerobot-V3
+  - id: openhumanwam-humannet
+    preset: humanwam
+    enabled: false
+    roots: /inspire/qb-ilm/project/embodied-basic-model/zhangjianing-253108140206/HUMANDATASET/Open-HumanWAM-50k-humannet/humannet
+    # Bind the real camera and control columns from the selected part.
+    fields:
+      frame: source_native
+      camera: null
+      order: null
+  - id: robochallenge-v2
+    preset: robochallenge
+    enabled: false
+    roots: /inspire/qb-ilm/project/embodied-basic-model/zhangjianing-253108140206/DATASET/Robochallengev2_lerobotv3
+  - id: bench2dex
+    enabled: false
+    roots: /data/bench2dex-lerobotv3

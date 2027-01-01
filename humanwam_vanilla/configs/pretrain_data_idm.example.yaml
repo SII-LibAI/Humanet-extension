@@ -1,0 +1,44 @@
+# Single group using stock Vanilla dimensions. Change the three dimensions
+# below together for a robot whose native control width differs from 16.
+_base_: _base_/pretrain_idm.yaml
+batch_size: 1
+num_workers: 2
+max_steps: 100
+save_every: 100
+experiment:
+  name: pretrain_data_idm
+  action_representation: absolute_world_eef
+model:
+  proprio_dim: 16
+  # Stock Vanilla W0, including the premerged head / left / right canvas.
+  video_vae_layout: robotwin_packed_multiview
+  latent_tshape_premerged_input: true
+  packed_head_reads_wrist0: true
+  packed_wrist_encode_separately: true
+  robotwin_packed_head_size: [256, 352]
+  robotwin_packed_wrist_size: [128, 176]
+  video_dit_config:
+    action_dim: 16
+  action_dit_config:
+    action_dim: 16
+data:
+  train:
+    _target_: humanwam.pretrain_data.PretrainDataset
+    _recursive_: false
+    manifest: ${paths.pretrain_source_manifest}
+    dataset_id: egopro
+    robot_type: egopro
+    processor: null
+    video_layout: ${model.video_vae_layout}
+    video_size: ${model.robotwin_packed_head_size}
+    wrist_size: ${model.robotwin_packed_wrist_size}
+    text_embedding_cache_dir: ${paths.text_embedding_cache_dir}
+    include_sidecar_context: false
+    load_motion: false
+paths:
+  output_dir: ./outputs/pretrain_data_idm
+  corpus_dataset_dirs: []
+  corpus_norm_stats: ./norm_stats
+  model__action_dit_pretrained_path: null
+  text_embedding_cache_dir: /data/text_cache
+  pretrain_source_manifest: ./configs/pretrain_data_sources.yaml

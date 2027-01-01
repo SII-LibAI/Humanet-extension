@@ -31,7 +31,10 @@ class GoalRobotVideoDataset(RobotVideoDataset):
                 for episode_id in child.episodes or range(child.num_episodes):
                     episode = child.meta.episodes[int(episode_id)]
                     task = self.goal_cache.resolve_task(path, episode)
-                    row = self.goal_cache.entry(task, int(episode_id), episode["tasks"][0])
+                    # Converted EEF datasets may store instructions only in frame task_index.
+                    # _get checks the actual sample prompt before using any cached goal.
+                    tasks = episode.get("tasks")
+                    row = self.goal_cache.entry(task, int(episode_id), tasks[0] if tasks else None)
                     self.goal_entries[index, int(episode_id)] = row
             logger.info("Training goals: %d matched episodes, generated=80%% terminal=20%%, cache=%s",
                         len(self.goal_entries), self.goal_cache.root)
@@ -48,7 +51,11 @@ class GoalRobotVideoDataset(RobotVideoDataset):
             prompt = (instruction if self.text_prompt_template is None else
                       self.text_prompt_template.format(task=instruction))
             if prompt != sample["prompt"]:
-                raise ValueError(f"Sample prompt does not match the cached goal for {key}")
+                raise ValueError(
+                    f"Sample prompt does not match the cached goal for {row['task']}/"
+                    f"episode_{row['episode_index']:06d} (dataset index {key[0]}): "
+                    f"cached={prompt!r}; sample={sample['prompt']!r}"
+                )
             if torch.rand(()).item() < PREGENERATED_GOAL_PROB:
                 goal = self.goal_cache.read(row)
                 sample["goal_image"] = resize_goal_image(goal, self.goal_head_size)

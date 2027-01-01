@@ -75,6 +75,9 @@ def test_train_goal_cache_checks_episode_prompt_and_file(tmp_path):
     ))
     cache = TrainGoalCache(tmp_path)
     np.testing.assert_array_equal(cache.read(cache.entry("adjust_bottle", 42, "Move the bottle")), rgb)
+    assert cache.entry("adjust_bottle", 42)["instruction"] == "Move the bottle"
+    with pytest.raises(ValueError, match="Missing training goal"):
+        cache.entry("adjust_bottle", 43)
     with pytest.raises(ValueError, match="instruction mismatch"):
         cache.entry("adjust_bottle", 42, "Different instruction")
     p.write_bytes(p.read_bytes() + b"corrupted")
