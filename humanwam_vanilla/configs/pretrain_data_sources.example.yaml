@@ -17,17 +17,17 @@ sources:
         left: observation.images.left_wrist
         right: observation.images.right_wrist
   - id: egopro-body
-    enabled: false
+    enabled: false 
     roots: /inspire/qb-ilm/project/embodied-basic-model/zhangjianing-253108140206/HUMANDATASET/egosuite_v3/egopro-body
   - id: egostand
-    enabled: false
+    enabled: true
     roots: /inspire/qb-ilm/project/embodied-basic-model/zhangjianing-253108140206/HUMANDATASET/egosuite_v3/egostand
   - id: egostand-body
     enabled: false
     roots: /inspire/qb-ilm/project/embodied-basic-model/zhangjianing-253108140206/HUMANDATASET/egosuite_v3/egostand-body
   - id: egodex
     enabled: false
-    roots: 
+    roots: /inspire/qb-ilm/project/embodied-basic-model/zhangjianing-253108140206/HUMANDATASET/Egodex-LerobotV3
   - id: agibot-g2a
     preset: g2a
     enabled: false
@@ -40,16 +40,8 @@ sources:
     enabled: false
     # The Joint preset dispatches per meta/info.json robot_type and keeps each
     # embodiment in its own statistics file. Point at the whole v3 release.
-    roots: /data/InternData-A1-v30
+    roots: /inspire/qb-ilm/project/embodied-basic-model/zhangjianing-253108140206/DATASET/InternData-A1-v30
   # Enable only one control contract per root in a manifest.
-  - id: interndata-a1-eef
-    enabled: false
-    roots: /data/InternData-A1-v30/articulation_tasks/split_aloha
-    fields:
-      camera_pose:
-        columns: [head_camera_to_robot_extrinsics]
-        order: wxyz
-        axes: opencv
   - id: hunyuan
     preset: hunyuan-retarget
     enabled: false
@@ -61,12 +53,33 @@ sources:
     # Bind the real camera and control columns from the selected part.
     fields:
       frame: source_native
-      camera: null
-      order: null
+      camera: observation.images.cam_high
+      order: wxyz
+      camera_pose:
+        columns: [observation.cam_extrinsic]
+        order: wxyz
+        axes: opencv
   - id: robochallenge-v2
     preset: robochallenge
     enabled: false
     roots: /inspire/qb-ilm/project/embodied-basic-model/zhangjianing-253108140206/DATASET/Robochallengev2_lerobotv3
   - id: bench2dex
     enabled: false
-    roots: /data/bench2dex-lerobotv3
+    roots: /inspire/qb-ilm/project/embodied-basic-model/zhangjianing-253108140206/HUMANDATASET/bench2dex-lerobotv3
+  - id: handson
+    preset: native
+    enabled: false
+    # Set to the converted HandsOn V3 root containing meta/info.json.
+    roots: /inspire/qb-ilm/project/embodied-basic-model/zhangjianing-253108140206/HUMANDATASET/handson_v3/train
+    fields:
+      kind: dexterous
+      route: dexterous/handson52
+      camera: observation.images.front
+      wrist_cameras:
+        left: observation.images.wrist_left
+        right: observation.images.wrist_right
+      # Right hand first, then left. Each hand has palm XYZ, rotvec and 20 finger values.
+      sides: rl
+      state: [{key: observation.state, width: 52}]
+      action: [{key: action, width: 52}]
+      action_offset: 0

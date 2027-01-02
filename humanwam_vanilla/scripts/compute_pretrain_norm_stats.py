@@ -4,16 +4,18 @@
 import argparse
 import json
 import sys
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 import numpy as np
+from tqdm import tqdm
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from humanwam.pretrain_data import (
     Source,
     manifest_roots,
     read_json,
+    resolve_control_contract,
     resolve_source_mapping,
     stats_path,
     write_json,
@@ -74,30 +76,76 @@ def calculate(item):
     return source.contract, steps, state, action
 
 
-def run(jobs, grouped, output, workers, stride, overwrite):
+def calculated_roots(args, pool, progress):
+    if pool is None:
+        for item in args:
+            result = calculate(item)
+            progress.update()
+            yield result
+        return
+
+    pending = {pool.submit(calculate, item): i for i, item in enumerate(args)}
+    ready = {}
+    next_index = 0
+    for future in as_completed(pending):
+        ready[pending.pop(future)] = future.result()
+        progress.update()
+        # Report completions immediately, but merge in manifest order so
+        # floating-point reductions are reproducible across worker counts.
+        while next_index in ready:
+            yield ready.pop(next_index)
+            next_index += 1
+
+
+def contract_differences(expected, actual, prefix=""):
+    for key in sorted(expected.keys() | actual.keys()):
+        left, right = expected.get(key, "<unset>"), actual.get(key, "<unset>")
+        path = f"{prefix}{key}"
+        if isinstance(left, dict) and isinstance(right, dict):
+            yield from contract_differences(left, right, f"{path}.")
+        elif left != right:
+            yield f"  {path}: {left!r} vs {right!r}"
+
+
+def check_group_contract(group, reference, root, contract):
+    sample_root, expected = reference
+    if expected != contract:
+        details = "\n".join(contract_differences(expected, contract))
+        raise ValueError(
+            f"Inconsistent controller/window contract in {group}\n"
+            f"  Reference: {sample_root}\n  Current:   {root}\n{details}\n"
+            "Use separate source IDs for different action or window definitions."
+        )
+
+
+def run(jobs, grouped, contracts, output, workers, stride, overwrite):
     totals = {}
-    pool = ProcessPoolExecutor(max_workers=workers) if workers > 1 else None
+    parallelism = min(workers, len(jobs))
+    pool = ProcessPoolExecutor(max_workers=parallelism) if parallelism > 1 else None
     try:
         args = [(*job, stride) for job in jobs]
-        results = pool.map(calculate, args) if pool else map(calculate, args)
-        for group, (contract, count, state, action) in zip(
-            grouped, results, strict=True
-        ):
-            if group not in totals:
-                totals[group] = (contract, [0], Moments(), Moments())
-            expected, seen, ss, aa = totals[group]
-            if contract != expected:
-                raise ValueError(
-                    f"Inconsistent controller/window contract in {group}; assign different source IDs"
-                )
-            if count:
-                ss.merge(state.count, state.mean, state.m2)
-                aa.merge(action.count, action.mean, action.m2)
-            seen[0] += count
+        with tqdm(
+            total=len(args),
+            desc="Computing normalization",
+            unit="root",
+            dynamic_ncols=True,
+        ) as progress:
+            results = calculated_roots(args, pool, progress)
+            for (root, _, _), group, (contract, count, state, action) in zip(
+                jobs, grouped, results, strict=True
+            ):
+                check_group_contract(group, contracts[group], root, contract)
+                if group not in totals:
+                    totals[group] = ([0], Moments(), Moments())
+                seen, ss, aa = totals[group]
+                if count:
+                    ss.merge(state.count, state.mean, state.m2)
+                    aa.merge(action.count, action.mean, action.m2)
+                seen[0] += count
     finally:
         if pool:
             pool.shutdown(cancel_futures=True)
-    for group, (contract, steps, state, action) in totals.items():
+    for group, (steps, state, action) in totals.items():
         if not steps[0]:
             raise ValueError(f"No training windows for {group}")
         path = stats_path(output, group)
@@ -106,7 +154,7 @@ def run(jobs, grouped, output, workers, stride, overwrite):
             "action": {"default": action.result()},
             "pretrain_data": {
                 "group": list(group),
-                "contract": contract,
+                "contract": contracts[group][1],
                 "split": "train",
                 "windows": steps[0],
                 "anchor_stride": stride,
@@ -144,7 +192,7 @@ def main():
         parser.error("Provide an output directory when computing statistics")
     if min(args.workers, args.anchor_stride) < 1:
         parser.error("Positive worker count and anchor stride required")
-    jobs, groups, mappings = [], [], {}
+    jobs, groups, mappings, contracts = [], [], {}, {}
     for root, entry, window in manifest_roots(
         args.manifest, set(args.dataset) if args.dataset else None
     ):
@@ -153,18 +201,21 @@ def main():
         if args.robot_type and robot not in args.robot_type:
             continue
         group = (entry["id"], robot)
+        mapping = resolve_source_mapping(info, entry)
         jobs.append((root, entry, window))
         groups.append(group)
         if args.show_mapping:
-            resolved = {
-                "dataset_id": entry["id"],
-                **resolve_source_mapping(info, entry),
-            }
+            resolved = {"dataset_id": entry["id"], "fps": info["fps"], **mapping}
             signature = json.dumps(resolved, sort_keys=True)
             item = mappings.setdefault(
                 signature, {**resolved, "example_root": str(root), "root_count": 0}
             )
             item["root_count"] += 1
+        else:
+            contract = resolve_control_contract(root, info, mapping, window)
+            check_group_contract(
+                group, contracts.setdefault(group, (root, contract)), root, contract
+            )
     if not jobs:
         parser.error("No selected roots")
     if args.show_mapping:
@@ -174,7 +225,15 @@ def main():
         for group in dict.fromkeys(groups):
             if stats_path(args.output, group).exists():
                 parser.error(f"Statistics already exist for {group}; use --overwrite")
-    run(jobs, groups, args.output, args.workers, args.anchor_stride, args.overwrite)
+    run(
+        jobs,
+        groups,
+        contracts,
+        args.output,
+        args.workers,
+        args.anchor_stride,
+        args.overwrite,
+    )
 
 
 if __name__ == "__main__":

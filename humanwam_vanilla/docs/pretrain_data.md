@@ -35,20 +35,26 @@ cp configs/pretrain_data_sources.example.yaml configs/pretrain_data_sources.yaml
 编辑 `configs/pretrain_data_sources.yaml`。将要统计的来源设为 `enabled: true`，把 `roots` 改成实际数据根或包含多个 V3 根的父目录。根目录是直接包含 `meta/info.json` 的目录。调窗口长度和视频采样间隔时改 `window.num_frames` 和 `window.video_stride`。调动作对齐时用 `fields.action_offset` 和 `fields.frame_stride`。例如服务器只有某几个来源，可保留其他项为 `enabled: false`。
 
 ```bash
-MANIFEST=configs/pretrain_data_sources.yaml
-STATS=/data/norm_stats/world_eef_w0
+MANIFEST=configs/pretrain_data_sources.example.yaml
+STATS=runs/norm_stats_32
 
 # 先打印通过清单和真实 info.json 解析的列、相机和活动筛选参数
 python scripts/compute_pretrain_norm_stats.py "$MANIFEST" --show-mapping --dataset egopro
 
 # 全量，统计所有已启用的来源
-python scripts/compute_pretrain_norm_stats.py "$MANIFEST" "$STATS" --workers 12
+python scripts/compute_pretrain_norm_stats.py "$MANIFEST" "$STATS" --workers 55
 
 # 或只算一个本体，使用 info.json 中 robot_type 的原始写法
 python scripts/compute_pretrain_norm_stats.py "$MANIFEST" /data/norm_stats/split_aloha \
   --dataset interndata-a1 --robot-type 'AgileX Split Aloha' --workers 8
 ```
 
+### 计算Humanwam
+```bash
+MANIFEST=/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/HumanNet/humanwam_vanilla/configs/pretrain_data_humanwam.yaml
+STATS=runs/norm_stats_32
+python scripts/compute_pretrain_norm_stats.py "$MANIFEST" "$STATS" --workers 110
+```
 默认走 LeRobot 的 `train` split 和全部可用训练锚点，先按数据入口做相同的列重排与坐标处理，再逐维统计。人类 retarget 的 EEF 直接在原世界坐标统计，之前的相机坐标统计需要重算。state 按当前锚点抽样，action 按它实际出现在训练窗口里的频次统计；无效位不参与。按根并行，`--workers` 主要加速同一清单里的多个 task/data 根，统计过程跳过视频、文本缓存与 GPU。输出为 `<输出目录>/id-<来源ID>/id-<robot_type>.json`，特殊路径字符会百分号编码。`--anchor-stride` 大于 1 用于快速试算，正式统计用默认的 `1`。如果要有意覆盖同一目录下已有统计，才加 `--overwrite`。切换动作列、坐标、窗口、活动筛选或动作偏移时重算，单独增加腕相机或切换 W0 不需要重算。训练里把 `paths.corpus_norm_stats` 指向该输出目录。
 
 ## Vanilla 单路启动

@@ -1,11 +1,14 @@
 """Local LeRobot v3 pretraining windows shared by the reader and statistics CLI."""
 
 import json
+import os
 from bisect import bisect_right
-from functools import lru_cache
+from functools import cached_property, lru_cache
+from glob import escape
 from hashlib import sha256
 from itertools import pairwise
 from pathlib import Path
+from string import Formatter
 from tempfile import NamedTemporaryFile
 
 import numpy as np
@@ -150,6 +153,17 @@ def parquet_range(path, start, stop, columns):
     return table.filter(
         pc.and_(pc.greater_equal(table["index"], start), pc.less(table["index"], stop))
     ).sort_by("index")
+
+
+def episode_rows_match(table, start, stop, episode):
+    if table is None or len(table) != stop - start:
+        return False
+    frames = np.arange(stop - start)
+    return (
+        np.array_equal(table["index"].to_numpy(), start + frames)
+        and np.array_equal(table["frame_index"].to_numpy(), frames)
+        and np.all(table["episode_index"].to_numpy() == episode)
+    )
 
 
 def idle_crop(values, valid, fps, settings):
@@ -449,18 +463,39 @@ def preset(source, features, robot_type):
     if source == "g2a":
 
         def components(key, field):
-            desc = features[key]["field_descriptions"]
+            feature = features[key]
+            width = feature["shape"][0]
+            desc = feature["field_descriptions"]
             prefix = field.split("/")[0]
+            left_key = f"{prefix}/left_effector/position"
+            right_key = f"{prefix}/right_effector/position"
             joints = desc[field]["indices"]
+            left = desc[left_key]["indices"]
+            right = desc[right_key]["indices"]
             if len(joints) != 14:
                 raise ValueError(f"Expected 14 G2A joints in {field}")
-            idx = [
-                *joints[:7],
-                *desc[f"{prefix}/left_effector/position"]["indices"],
-                *joints[7:],
-                *desc[f"{prefix}/right_effector/position"]["indices"],
+            if len(left) != 1 or len(right) != 1:
+                raise ValueError(
+                    f"Expected one G2A effector position per side in {key}"
+                )
+            indices = [*joints[:7], *left, *joints[7:], *right]
+            if any(type(i) is not int or not 0 <= i < width for i in indices) or len(
+                set(indices)
+            ) != len(indices):
+                raise ValueError(
+                    f"Invalid G2A Joint16 indices for {key} (width {width}): {indices}"
+                )
+            return [
+                {
+                    **part(key, width, indices),
+                    "g2a_layout": [
+                        f"{field}[0:7]",
+                        left_key,
+                        f"{field}[7:14]",
+                        right_key,
+                    ],
+                }
             ]
-            return [part(key, features[key]["shape"][0], idx)]
 
         return {
             **native,
@@ -499,6 +534,16 @@ def preset(source, features, robot_type):
             "observation.image",
             "observation.images.head_left",
         )
+        if source == "bench2dex":
+            native["kind"] = "dexterous"
+            for category, key in (("state", "observation.state"), ("action", "action")):
+                feature = features[key]
+                native[category] = [
+                    {
+                        **part(key, int(np.prod(feature["shape"]))),
+                        "names": feature.get("names"),
+                    }
+                ]
         return {
             **native,
             "camera": next((key for key in candidates if key in features), None),
@@ -519,8 +564,7 @@ def resolve_source_mapping(info, entry):
         raise ValueError(
             "fields.wrist_cameras must map left/right to video keys or null"
         )
-    # Keep camera-only additions out of the action stats contract. The main
-    # camera stays in it because its calibration may define the action frame.
+    # Wrist keys are only used by the video loader.
     spec = {**preset(profile, features, robot_type), **overrides}
     if profile in RETARGET_EEF_PROFILES:
         if spec.pop("camera_pose", None) is not None or spec["frame"] not in {
@@ -555,9 +599,122 @@ def resolve_source_mapping(info, entry):
     return {
         "preset": profile,
         "robot_type": robot_type,
+        "route": spec.get("route", f"{spec['kind']}/{robot_type}"),
         "cameras": cameras,
         "fields": spec,
     }
+
+
+def normalization_contract(contract):
+    """Compare only options that change state/action values or sampled windows."""
+    fields = {
+        key: value
+        for key, value in contract["fields"].items()
+        if key not in {"camera", "motion", "sidecar"}
+    }
+    for category in ("state", "action"):
+        if category in fields:
+            parts = []
+            for component in fields[category]:
+                component = dict(component)
+                indices = component.get("indices")
+                if "g2a_layout" in component:
+                    # Each root maps these controller fields from its own packed offsets.
+                    component.pop("width", None)
+                    component.pop("indices", None)
+                elif indices and min(indices) >= 0:
+                    # Absolute indices determine the output regardless of the source width.
+                    component.pop("width", None)
+                parts.append(component)
+            fields[category] = parts
+    return {**contract, "fields": fields}
+
+
+def resolve_control_contract(root, info, mapping, window, split="train"):
+    """Resolve normalization metadata before reading episode/action Parquet."""
+    if info["codebase_version"] != "v3.0":
+        raise ValueError(f"Expected LeRobot v3: {root}")
+    spec = mapping["fields"]
+    camera = mapping["cameras"]["main"]
+    if info["features"].get(camera, {}).get("dtype") != "video":
+        raise ValueError(f"{root}: set fields.camera to an existing video key")
+    if split not in info["splits"]:
+        raise ValueError(f"{root}: no named split {split!r}")
+    kind = spec["kind"]
+    camera_pose = spec.get("camera_pose")
+    if kind == "dexterous" and spec.get("sides", "lr") not in {"lr", "rl"}:
+        raise ValueError(f"{root}: fields.sides must be 'lr' or 'rl'")
+    if kind == "eef16":
+        if not spec.get("order") or not (camera_pose or spec.get("frame")):
+            raise ValueError(
+                f"{root}: EEF requires fields.order and camera_pose or explicit frame"
+            )
+        if camera_pose and spec.get("frame") == "camera":
+            raise ValueError(
+                f"{root}: camera poses would transform camera-frame targets twice"
+            )
+    fps = float(info["fps"])
+    num_frames = int(window.get("num_frames", 33))
+    video_stride = int(window.get("video_stride", 4))
+    frame_stride = int(spec.get("frame_stride", 1))
+    first_action = int(
+        spec.get("action_offset", frame_stride if spec.get("annotation") else 0)
+    )
+    if min(num_frames - 1, video_stride, frame_stride) < 1 or first_action < 0:
+        raise ValueError(f"{root}: invalid window strides or action offset")
+    idle = spec.get("idle_filter")
+    if idle is not None:
+        if not spec.get("annotation"):
+            raise ValueError(
+                f"{root}: idle_filter requires a retarget annotation table"
+            )
+        idle = {**RETARGET_IDLE_FILTER, **idle}
+        scalars = (fps, idle["position_threshold"], idle["rotation_threshold_rad_s"])
+        if (
+            type(idle["window"]) is not int
+            or idle["window"] < 2
+            or not 0 < idle["min_active_ratio"] <= 1
+            or not all(np.isfinite(value) and value > 0 for value in scalars)
+        ):
+            raise ValueError(f"{root}: invalid retarget idle_filter settings")
+        spec = {**spec, "idle_filter": idle}
+    return normalization_contract(
+        {
+            "control": kind,
+            "route": mapping["route"],
+            "fps": fps,
+            "num_frames": num_frames,
+            "action_offsets": [
+                first_action + n * frame_stride for n in range(num_frames - 1)
+            ],
+            "video_offsets": [
+                n * frame_stride for n in range(0, num_frames, video_stride)
+            ],
+            "fields": spec,
+        }
+    )
+
+
+def discover_data_roots(path):
+    def onerror(error):
+        # An auxiliary directory may be removed concurrently with discovery.
+        if not isinstance(error, FileNotFoundError):
+            raise error
+
+    # Prune before traversal. In particular, don't visit EgoDex's hidden
+    # backfill trees or the internal files of a LeRobot dataset root.
+    for directory, children, _ in os.walk(path, onerror=onerror):
+        root = Path(directory)
+        if (root / "meta/info.json").is_file():
+            children.clear()
+            yield root
+        else:
+            children[:] = [
+                name
+                for name in children
+                if not name.startswith(".")
+                and name not in {"meta", "videos", "provenance"}
+            ]
 
 
 def manifest_roots(manifest, dataset_ids=None):
@@ -575,12 +732,7 @@ def manifest_roots(manifest, dataset_ids=None):
         paths = [configured] if isinstance(configured, str) else configured
         for value in paths:
             path = (manifest.parent / value).resolve()
-            if (path / "meta/info.json").is_file():
-                roots = [path]
-            else:
-                roots = sorted(
-                    info.parent.parent for info in path.rglob("meta/info.json")
-                )
+            roots = sorted(discover_data_roots(path))
             if not roots:
                 raise FileNotFoundError(f"No LeRobot v3 datasets under {path}")
             for root in roots:
@@ -594,40 +746,20 @@ class Source:
     def __init__(self, root, entry, window, split="train"):
         self.root = root
         info = read_json(root / "meta/info.json")
-        if info["codebase_version"] != "v3.0":
-            raise ValueError(f"Expected LeRobot v3: {root}")
         self.features = info["features"]
         self.dataset_id = entry["id"]
         mapping = resolve_source_mapping(info, entry)
+        self._contract = resolve_control_contract(root, info, mapping, window, split)
         self.robot_type = mapping["robot_type"]
         self.cameras, self.spec = mapping["cameras"], mapping["fields"]
-        self.control_kind = self.spec["kind"]
+        self.control_kind = self.contract["control"]
         self.camera = self.cameras["main"]
-        if (
-            self.camera not in self.features
-            or self.features[self.camera]["dtype"] != "video"
-        ):
-            raise ValueError(f"{root}: set fields.camera to an existing video key")
-        self.fps = float(info["fps"])
-        self.num_frames = int(window.get("num_frames", 33))
+        self.fps = self.contract["fps"]
+        self.num_frames = self.contract["num_frames"]
         self.video_stride = int(window.get("video_stride", 4))
         self.frame_stride = int(self.spec.get("frame_stride", 1))
-        first_action = int(
-            self.spec.get(
-                "action_offset", self.frame_stride if self.spec.get("annotation") else 0
-            )
-        )
-        if (
-            min(self.num_frames - 1, self.video_stride, self.frame_stride) < 1
-            or first_action < 0
-        ):
-            raise ValueError("Invalid window strides or action offset")
-        self.video_offsets = (
-            np.arange(0, self.num_frames, self.video_stride) * self.frame_stride
-        )
-        self.action_offsets = (
-            np.arange(self.num_frames - 1) * self.frame_stride + first_action
-        )
+        self.video_offsets = np.asarray(self.contract["video_offsets"])
+        self.action_offsets = np.asarray(self.contract["action_offsets"])
         self.last_offset = max(
             int(self.video_offsets[-1]), int(self.action_offsets[-1])
         )
@@ -638,43 +770,14 @@ class Source:
         self.camera_pose = self.spec.get("camera_pose")
         self.order = self.spec.get("order")
         self.sides = self.spec.get("sides", "lr")
-        if self.control_kind == "eef16":
-            if not self.order or not (self.camera_pose or self.spec.get("frame")):
-                raise ValueError(
-                    f"{root}: EEF requires fields.order and camera_pose or explicit frame"
-                )
-            if self.camera_pose and self.spec.get("frame") == "camera":
-                raise ValueError(
-                    f"{root}: camera poses would transform camera-frame targets twice"
-                )
-        self.route = self.spec.get("route", f"{self.control_kind}/{self.robot_type}")
-        splits = info["splits"]
-        if split not in splits:
-            raise ValueError(f"{root}: no named split {split!r}")
-        lo, hi = map(int, splits[split].split(":"))
+        self.route = self.contract["route"]
+        lo, hi = map(int, info["splits"][split].split(":"))
         episodes = [
             row for row in episode_records(root) if lo <= row["episode_index"] < hi
         ]
-        idle = self.spec.get("idle_filter")
+        idle = self.contract["fields"].get("idle_filter")
         crops = {}
         if idle is not None:
-            if not self.annotation:
-                raise ValueError(
-                    f"{root}: idle_filter requires a retarget annotation table"
-                )
-            idle = {**RETARGET_IDLE_FILTER, **idle}
-            scalars = (
-                self.fps,
-                idle["position_threshold"],
-                idle["rotation_threshold_rad_s"],
-            )
-            if (
-                type(idle["window"]) is not int
-                or idle["window"] < 2
-                or not 0 < idle["min_active_ratio"] <= 1
-                or not all(np.isfinite(value) and value > 0 for value in scalars)
-            ):
-                raise ValueError(f"{root}: invalid retarget idle_filter settings")
             self.spec["idle_filter"] = idle
             crops = retarget_activity_bounds(
                 root / self.annotation, episodes, self.fps, idle
@@ -711,13 +814,99 @@ class Source:
             arrays.append(values if indices is None else values[:, indices])
         return np.concatenate(arrays, axis=-1)
 
+    @cached_property
+    def _data_shard_ranges(self):
+        pattern = "".join(
+            escape(literal) + ("*" if field is not None else "")
+            for literal, field, _, _ in Formatter().parse(self.data_path)
+        )
+        ranges = []
+        for path in sorted(self.root.glob(pattern)):
+            intervals = parquet_intervals(path)
+            if intervals:
+                ranges.append(
+                    (
+                        min(lo for lo, _ in intervals),
+                        max(hi for _, hi in intervals),
+                        path,
+                    )
+                )
+        return ranges
+
+    def _episode_frames(self, row, columns):
+        start, stop = row["dataset_from_index"], row["dataset_to_index"]
+        episode = row["episode_index"]
+        path = self.root / self.data_path.format(
+            chunk_index=row["data/chunk_index"], file_index=row["data/file_index"]
+        )
+        if stop - start != row["length"] or stop <= start:
+            raise ValueError(
+                f"{self.root}: episode={episode} metadata length={row['length']} disagrees with index range [{start}, {stop})"
+            )
+
+        def read(shard):
+            names = set(parquet_schema(shard).names)
+            masks = [
+                key
+                for key in ("frame_valid", "state_valid_mask", "action_valid_mask")
+                if key in names
+            ]
+            return parquet_range(shard, start, stop, [*columns, *masks])
+
+        try:
+            table = read(path)
+        except FileNotFoundError:
+            table = None
+        if episode_rows_match(table, start, stop, episode):
+            return table
+
+        # Some converted datasets carry a stale file pointer or an episode
+        # whose index range crosses shards. Recover by global index, then
+        # verify the episode and local frame IDs before using any rows.
+        candidates = [
+            shard
+            for lo, hi, shard in self._data_shard_ranges
+            if lo < stop and hi >= start
+        ]
+        if candidates:
+            tables = [
+                table if shard == path and table is not None else read(shard)
+                for shard in candidates
+            ]
+            table = pa.concat_tables(tables).sort_by("index")
+            if episode_rows_match(table, start, stop, episode):
+                return table
+
+        indices = (
+            np.array([], dtype=np.int64) if table is None else table["index"].to_numpy()
+        )
+        missing = np.setdiff1d(np.arange(start, stop), indices)
+        duplicates = len(indices) - len(np.unique(indices))
+        mismatched = []
+        if table is not None:
+            episodes = table["episode_index"].to_numpy()
+            frames = table["frame_index"].to_numpy()
+            wrong = np.flatnonzero((episodes != episode) | (frames != indices - start))
+            mismatched = list(
+                zip(
+                    indices[wrong[:8]].tolist(),
+                    episodes[wrong[:8]].tolist(),
+                    frames[wrong[:8]].tolist(),
+                )
+            )
+        raise ValueError(
+            f"Missing/incorrect frame rows: {path} episode={episode}; "
+            f"expected indexes [{start}, {stop}) and frame_index [0, {row['length']}), "
+            f"found {len(indices)} rows in {len(candidates)} candidate shards; "
+            f"first missing indexes: {missing[:8].tolist()}; duplicate indexes: {duplicates}; "
+            f"mismatched (index, episode_index, frame_index): {mismatched}. "
+            "Check for incomplete data shards or stale meta/episodes offsets."
+        )
+
     @lru_cache(maxsize=8)  # noqa: B019 - Bound the episode array cache across all roots per worker.
     def episode_data(self, episode):
         row = self.episodes[episode]
         start, stop = row["dataset_from_index"], row["dataset_to_index"]
-        path = self.root / self.data_path.format(
-            chunk_index=row["data/chunk_index"], file_index=row["data/file_index"]
-        )
         columns = list(INDEX) + ["task_index"]
         if not self.annotation:
             columns.extend(
@@ -725,23 +914,7 @@ class Source:
             )
         if self.camera_pose:
             columns.extend(self.camera_pose.get("columns", []))
-        frame_cols = set(parquet_schema(path).names)
-        columns.extend(
-            key
-            for key in ("frame_valid", "state_valid_mask", "action_valid_mask")
-            if key in frame_cols
-        )
-        table = parquet_range(path, start, stop, columns)
-        expected = np.arange(stop - start)
-        if (
-            len(table) != row["length"]
-            or not np.array_equal(table["index"].to_numpy(), start + expected)
-            or not np.array_equal(table["frame_index"].to_numpy(), expected)
-            or not np.all(table["episode_index"].to_numpy() == row["episode_index"])
-        ):
-            raise ValueError(
-                f"Missing/incorrect frame rows: {path} episode={row['episode_index']}"
-            )
+        table = self._episode_frames(row, columns)
         if self.annotation:
             state, state_ok = self._human_annotations(table, start, stop)
             action, action_ok = state, state_ok.copy()
@@ -872,6 +1045,13 @@ class Source:
             if self.spec.get("mask_gripper", False):
                 sm[:, [7, 15]] = False
                 am[..., [7, 15]] = False
+        elif self.control_kind == "dexterous" and self.sides == "rl":
+            state, sm, action, am = (
+                values.reshape(*values.shape[:-1], 2, values.shape[-1] // 2)[
+                    ..., ::-1, :
+                ].reshape(values.shape)
+                for values in (state, sm, action, am)
+            )
         return np.where(sm, state, 0), sm, np.where(am, action, 0), am
 
     def control_batches(self, anchors_per_batch=128, stride=1):
@@ -883,15 +1063,7 @@ class Source:
     @property
     def contract(self):
         """Comparable, root-independent definition of the controller values."""
-        return {
-            "control": self.control_kind,
-            "route": self.route,
-            "fps": self.fps,
-            "num_frames": self.num_frames,
-            "action_offsets": self.action_offsets.tolist(),
-            "video_offsets": self.video_offsets.tolist(),
-            "fields": self.spec,
-        }
+        return self._contract
 
     @lru_cache(maxsize=16)  # noqa: B019 - Bound per-worker sidecars globally, including multi-root datasets.
     def annotations(self):
@@ -1079,7 +1251,10 @@ class PretrainDataset:
                     )
                 doc = self.norm[group]
                 meta = doc["pretrain_data"]
-                if tuple(meta["group"]) != group or meta["contract"] != source.contract:
+                if (
+                    tuple(meta["group"]) != group
+                    or normalization_contract(meta["contract"]) != source.contract
+                ):
                     raise ValueError(
                         f"Normalization contract differs for {source.root}"
                     )

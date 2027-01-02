@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Convert frame-level G2A subtask ids into inclusive WSA15 sidecar spans."""
-
+"""
+python scripts/convert_agibot_g2a_sidecar.py /inspire/qb-ilm/project/embodied-basic-model/zhangjianing-253108140206/DATASET/Agibot_2026_Lerobotv3/ImitationLearning
+"""
 import argparse
 import sys
 from itertools import groupby
