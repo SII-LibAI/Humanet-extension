@@ -1035,7 +1035,7 @@ class RobotVideoDataset(torch.utils.data.Dataset):
             )
             self._pretrain_sources = PretrainSources(
                 manifest, dataset_id, robot_type, split, pretrained_norm_stats,
-                training=text_embedding_cache_dir is not None or text_embedding_pack_dir is not None,
+                training=is_training_set or text_embedding_cache_dir is not None or text_embedding_pack_dir is not None,
                 three_route=three_route,
             )
             return

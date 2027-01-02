@@ -10,14 +10,14 @@
 
 ```bash
 export DATABASE=/inspire/qb-ilm/project/embodied-basic-model/zhangjianing-253108140206
-export MID=/实际路径/HumanWAM-Vanilla-Base/midtrained/step_010000.pt
-export WAN_CACHE=/实际路径/wan-model-cache
-export TEXT_CACHE=/实际路径/vanilla_text_cache
+export MID=/inspire/hdd/global_user/zhangjianing-253108140206/dataset/model/human-wam/midtrained/step_010000.pt
+export WAN_CACHE=/inspire/hdd/global_user/zhangjianing-253108140206/dataset/model/checkpoints
 export DIFFSYNTH_MODEL_BASE_PATH="$WAN_CACHE"
-export RUN="$PWD/outputs/three_route_mid_smoke"
+export RUN="/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/HumanNet/humanwam_vanilla/runs/pretrain-smoke"
 export ROOT_EEF="$DATABASE/HUMANDATASET/egosuite_v3/egopro/shard-000083"
 export ROOT_JOINT="$DATABASE/DATASET/InternData-A1-v30/articulation_tasks/split_aloha/rotate_the_left_hearth_right_arm_clockwise"
 export ROOT_HANDSON="$DATABASE/HUMANDATASET/handson_v3/train"
+export CC=/usr/bin/gcc
 mkdir -p "$RUN"
 
 python - <<'PY'
@@ -108,7 +108,7 @@ cat > "$RUN/train.yaml" <<EOF
 _base_: "$PWD/configs/pretrain_data_three_route.example.yaml"
 experiment:
   name: three_route_mid_smoke
-batch_size: 1
+batch_size: 24
 num_workers: 0
 dataloader_timeout: 0
 max_steps: 40
@@ -125,20 +125,43 @@ resume_mot_skip_prefixes:
   - mixtures.action.source_heads.
 model:
   skip_dit_load_from_pretrain: true
-  mot_compile_blocks: false
-  vae_compile_encoder: false
+  mot_compile_blocks: true
+  vae_compile_encoder: true
 paths:
   pretrain_source_manifest: "$MANIFEST"
   corpus_norm_stats: "$STATS"
-  text_embedding_cache_dir: "$TEXT_CACHE"
-  output_dir: "$RUN/run"
+  output_dir: "$RUN"
 EOF
 
 python scripts/train.py --config "$RUN/train.yaml" --init-checkpoint "$MID" --print-config
 
+
 set -o pipefail
-CUDA_VISIBLE_DEVICES=0 python -u scripts/train.py \
-  --config "$RUN/train.yaml" --init-checkpoint "$MID" 2>&1 | tee "$RUN/train.log"
+cd /inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/HumanNet/humanwam_vanilla
+REPO=/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/HumanNet
+ROOT=/inspire/hdd/global_user/zhangjianing-253108140206
+export PYTHON_BIN="$REPO/.venv/train/bin/python"
+export PYTHONWARNINGS="ignore:The video decoding and encoding capabilities of torchvision are deprecated:UserWarning"
+export DIFFSYNTH_MODEL_BASE_PATH="$ROOT/dataset/model/checkpoints"
+export DIFFSYNTH_SKIP_DOWNLOAD=true
+export RUN="/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/HumanNet/humanwam_vanilla/runs/pretrain-smoke"
+OMEGA="/inspire/hdd/global_user/zhangjianing-253108140206/dataset/model/vggt_omega_1b_256_text.pt"
+RUN_DIR="./runs/pretrain-smoke-$(date +%Y%m%d-%H%M%S)"
+STATS=/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/HumanNet/humanwam_vanilla/runs/norm_stats_32
+export CC=/usr/bin/gcc
+export NPROC_PER_NODE=2
+bash scripts/train.sh \
+  --config "$RUN/train.yaml" \
+  --init-checkpoint "$MID" \
+  "model.future_3d.omega_checkpoint_path=$OMEGA" \
+  model.redirect_common_files=true \
+  batch_size=16 \
+  model.load_text_encoder=true \
+  paths.text_embedding_cache_dir=null \
+  "paths.corpus_norm_stats=$STATS" \
+  gradient_accumulation_steps=1 \
+  max_steps=40 \
+  "paths.output_dir=$RUN_DIR"
 ```
 
 本地训练代码用 checkpoint 的 `mot` 字典加载视频和动作专家。若你手上的文件命名或来源不确定，可在启动前只读取 checkpoint 元数据确认两个主干和旧接口的形状。若 checkpoint 只有 `dit`，加载器只能读取视频专家。定制 checkpoint 若有顶层 `source_proprio_encoders`，当前跳过主 proprio 的配置不会跳过该字典，需先确认其形状和路由名是否兼容。官方原始中训练配方未配置 `source_proprio_encoders`。

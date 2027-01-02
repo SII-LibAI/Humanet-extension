@@ -1239,11 +1239,28 @@ class FastWAM(torch.nn.Module):
             width // int(self.vae.upsampling_factor),
         )
 
+    def _training_text_context(self, sample, batch_size):
+        context = sample.get("context")
+        context_mask = sample.get("context_mask")
+        if context is not None or context_mask is not None:
+            if context is None or context_mask is None:
+                raise ValueError("Cached text requires both context and context_mask")
+            return context, context_mask
+
+        if self.text_encoder is None or self.tokenizer is None:
+            raise ValueError("Provide cached context or set model.load_text_encoder=true for online text encoding")
+        prompts = sample.get("prompt")
+        if isinstance(prompts, str):
+            prompts = [prompts]
+        if not isinstance(prompts, (list, tuple)) or len(prompts) != batch_size or not all(
+            isinstance(prompt, str) for prompt in prompts
+        ):
+            raise ValueError("Online text encoding requires one prompt string per sample")
+        return self.encode_prompt(list(prompts))
+
     def build_inputs(self, sample, tiled: bool = False):
         video = sample.get("video")
         precomputed_video_latents = sample.get("video_latents")
-        context = sample["context"]
-        context_mask = sample["context_mask"]
         proprio = sample.get("proprio", None)
         if precomputed_video_latents is not None:
             batch_size = int(precomputed_video_latents.shape[0])
@@ -1262,6 +1279,7 @@ class FastWAM(torch.nn.Module):
         else:
             batch_size, _, num_frames, height, width = video.shape
 
+        context, context_mask = self._training_text_context(sample, batch_size)
         action = sample["action"]
 
         action_is_pad = sample.get("action_is_pad", None)

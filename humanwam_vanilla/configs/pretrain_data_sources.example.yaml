@@ -16,7 +16,7 @@ sources:
         left: observation.images.left_wrist
         right: observation.images.right_wrist
   - id: egopro-body
-    enabled: false
+    enabled: true
     fields:
       camera: observation.images.head_left
       wrist_cameras:
