@@ -50,15 +50,18 @@ sources:
     preset: humanwam
     enabled: true
     roots: /inspire/qb-ilm/project/embodied-basic-model/zhangjianing-253108140206/HUMANDATASET/Open-HumanWAM-50k-humannet/humannet
-    # Bind the real camera and control columns from the selected part.
+    # Recompute HumanNet statistics after converting frame-wise poses to world.
     fields:
-      frame: source_native
+      frame: camera
+      output_frame: world
       camera: observation.images.cam_high
       order: wxyz
+      sides: lr
       camera_pose:
         columns: [observation.cam_extrinsic]
         order: wxyz
         axes: opencv
+        direction: source_from_camera
   - id: robochallenge-v2
     preset: robochallenge
     enabled: false

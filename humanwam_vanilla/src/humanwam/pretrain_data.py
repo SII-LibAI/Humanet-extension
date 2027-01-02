@@ -5,7 +5,6 @@ import os
 from bisect import bisect_right
 from functools import cached_property, lru_cache
 from glob import escape
-from hashlib import sha256
 from itertools import pairwise
 from pathlib import Path
 from string import Formatter
@@ -17,7 +16,6 @@ import pyarrow.parquet as pq
 import yaml
 
 INDEX = ("index", "episode_index", "frame_index", "timestamp")
-PROMPT = "A video recorded from a robot's point of view executing the following instruction: {task}"
 W0_LAYOUT = "robotwin_packed_multiview"
 # Ordered role aliases used only when the source manifest does not override a wrist.
 # The main camera and all action/state columns are selected by preset() below.
@@ -294,7 +292,7 @@ def camera_transform(values, order="wxyz"):
     return np.where(valid[..., None, None], output, np.nan)
 
 
-def encode_eef(values, mask, order, sides, transform=None):
+def encode_eef(values, mask, order, sides, transform=None, *, to_world=False):
     from scipy.spatial.transform import Rotation
 
     x = np.asarray(values).reshape(*values.shape[:-1], 2, 8).copy()
@@ -311,11 +309,17 @@ def encode_eef(values, mask, order, sides, transform=None):
         r = transform[..., :3, :3]
         tr_ok = np.isfinite(transform).all(axis=(-1, -2))
         r = np.where(tr_ok[..., None, None], r, np.eye(3))
-        rt = r.swapaxes(-1, -2)
         translation = np.where(tr_ok[..., None], transform[..., :3, 3], 0.0)
-        x[..., :3] = np.einsum(
-            "...ij,...aj->...ai", rt, x[..., :3] - translation[..., None, :]
-        )
+        rotation = r if to_world else r.swapaxes(-1, -2)
+        translation = translation[..., None, :]
+        if to_world:
+            x[..., :3] = (
+                np.einsum("...ij,...aj->...ai", rotation, x[..., :3]) + translation
+            )
+        else:
+            x[..., :3] = np.einsum(
+                "...ij,...aj->...ai", rotation, x[..., :3] - translation
+            )
         p_ok = ok[..., :3].all(axis=-1) & tr_ok[..., None]
         ok[..., :3] = p_ok[..., None]
         q_ok &= tr_ok[..., None]
@@ -325,7 +329,7 @@ def encode_eef(values, mask, order, sides, transform=None):
             .reshape(*q.shape[:-1], 3, 3)
         )
         q = (
-            Rotation.from_matrix((rt[..., None, :, :] @ re).reshape(-1, 3, 3))
+            Rotation.from_matrix((rotation[..., None, :, :] @ re).reshape(-1, 3, 3))
             .as_quat()
             .reshape(q.shape)
         )
@@ -432,7 +436,6 @@ def interndata_preset(source, features, robot_type):
         "camera": camera,
         "state": state,
         "action": action,
-        "order": "wxyz",
     }
 
 
@@ -534,6 +537,8 @@ def preset(source, features, robot_type):
             "observation.image",
             "observation.images.head_left",
         )
+        if source == "robochallenge":
+            candidates += ("observation.images.cam_global", "global_image")
         if source == "bench2dex":
             native["kind"] = "dexterous"
             for category, key in (("state", "observation.state"), ("action", "action")):
@@ -576,11 +581,31 @@ def resolve_source_mapping(info, entry):
             )
         spec["frame"] = "world"
     cameras = {"main": spec["camera"]}
+    robot_key = ""
+    if profile == "robochallenge":
+        robot_key = "".join(char for char in robot_type.lower() if char.isalnum())
+        robot_key = robot_key.removeprefix("robochallenge")
     for side, aliases in WRIST_CAMERA_KEYS.items():
         if profile in {"interndata-a1", "interndata-a1-eef"} and side == "left":
             aliases += ("images.rgb.hand", "observation.images.hand")
         if profile == "robotwin":
             aliases += (f"observation.images.{side}_camera",)
+        if profile == "robochallenge":
+            if robot_key in {"arx5", "ur5"}:
+                # A single wrist occupies the left W0 slot. cam_side is a fixed view.
+                aliases = (
+                    aliases
+                    + WRIST_CAMERA_KEYS["right"]
+                    + (
+                        "observation.images.cam_arm",
+                        "wrist_image",
+                        "observation.images.left",
+                    )
+                    if side == "left"
+                    else ()
+                )
+            elif robot_key in {"aloha", "dosw1", "w1"}:
+                aliases += (f"observation.images.{side}",)
         default = next(
             (key for key in aliases if features.get(key, {}).get("dtype") == "video"),
             None,
@@ -610,8 +635,10 @@ def normalization_contract(contract):
     fields = {
         key: value
         for key, value in contract["fields"].items()
-        if key not in {"camera", "motion", "sidecar"}
+        if key not in {"camera", "motion", "sidecar", "joint_slots"}
     }
+    if contract["control"] != "eef16":
+        fields.pop("order", None)
     for category in ("state", "action"):
         if category in fields:
             parts = []
@@ -649,7 +676,12 @@ def resolve_control_contract(root, info, mapping, window, split="train"):
             raise ValueError(
                 f"{root}: EEF requires fields.order and camera_pose or explicit frame"
             )
-        if camera_pose and spec.get("frame") == "camera":
+        if spec.get("output_frame") == "world":
+            if spec.get("frame") != "camera" or not camera_pose:
+                raise ValueError(
+                    f"{root}: output_frame=world requires camera-frame poses and camera_pose"
+                )
+        elif camera_pose and spec.get("frame") == "camera":
             raise ValueError(
                 f"{root}: camera poses would transform camera-frame targets twice"
             )
@@ -1033,14 +1065,22 @@ class Source:
             am[targets],
         )
         if self.control_kind == "eef16":
+            to_world = self.spec.get("output_frame") == "world"
             transform = extrinsic[anchors] if extrinsic is not None else None
-            state, sm = encode_eef(state, sm, self.order, self.sides, transform)
+            action_transform = transform[:, None] if transform is not None else None
+            if to_world:
+                # Released HumanWAM EEF at each target tick uses that tick's moving camera.
+                action_transform = extrinsic[targets]
+            state, sm = encode_eef(
+                state, sm, self.order, self.sides, transform, to_world=to_world
+            )
             action, am = encode_eef(
                 action,
                 am,
                 self.order,
                 self.sides,
-                transform[:, None] if transform is not None else None,
+                action_transform,
+                to_world=to_world,
             )
             if self.spec.get("mask_gripper", False):
                 sm[:, [7, 15]] = False
@@ -1131,52 +1171,6 @@ def sources_for(manifest, dataset_id=None, robot_type=None, split="train"):
         yield Source(root, entry, window, split)
 
 
-def decode_video(query, fps, size):
-    import av
-    import torch
-
-    path, timestamps = query
-    images = []
-    with av.open(str(path)) as file:
-        stream = file.streams.video[0]
-        stream.codec_context.thread_count = 1
-        if timestamps[0] > 0:
-            file.seek(
-                int(timestamps[0] / float(stream.time_base)),
-                stream=stream,
-                backward=True,
-            )
-        for frame in file.decode(stream):
-            if frame.time is None:
-                continue
-            # CFR LeRobot video timestamps identify discrete frames. Float32
-            # storage permits a small rounding error, not a missing frame.
-            delta = frame.time - timestamps[len(images)]
-            if delta < -0.45 / fps:
-                continue
-            if delta > 0.45 / fps:
-                break
-            images.append(
-                frame.reformat(
-                    width=size[1], height=size[0], format="rgb24"
-                ).to_ndarray()
-            )
-            if len(images) == len(timestamps):
-                break
-    if len(images) != len(timestamps):
-        raise ValueError(
-            f"Video frame/time mismatch in {path}, matched {len(images)}/{len(timestamps)}"
-        )
-    return (
-        torch.tensor(np.stack(images))
-        .permute(3, 0, 1, 2)
-        .contiguous()
-        .float()
-        .div_(127.5)
-        .sub_(1)
-    )
-
-
 def stats_group(source):
     return source.dataset_id, source.robot_type
 
@@ -1193,34 +1187,86 @@ def stats_path(directory, group):
     return directory / name(group[0]) / (name(group[1]) + ".json")
 
 
-class PretrainDataset:
-    """Vanilla Hydra dataset target; select a homogeneous group for stock IDM."""
+THREE_ROUTE_WIDTH = 52
+JOINT_SLOTS_BY_WIDTH = {
+    7: (*range(6), 7),
+    8: tuple(range(8)),
+    14: (*range(6), 7, *range(8, 14), 15),
+    16: tuple(range(16)),
+}
+
+
+def three_route_slots(source):
+    if source.control_kind == "eef16":
+        frame = source.spec.get("output_frame", source.spec.get("frame"))
+        if frame != "world" or (
+            source.camera_pose and source.spec.get("output_frame") != "world"
+        ):
+            raise ValueError(
+                f"{source.root}: shared EEF route requires world-frame targets"
+            )
+        return "human_eef", {
+            category: tuple(range(16)) for category in ("state", "action")
+        }
+    if source.route == "dexterous/handson52":
+        return "handson", {
+            category: tuple(range(52)) for category in ("state", "action")
+        }
+    if source.control_kind != "joint":
+        raise ValueError(
+            f"{source.root}: three-route mode supports only human EEF, Joint and HandsOn"
+        )
+
+    slots = {}
+    overrides = source.spec.get("joint_slots", {})
+    for category in ("state", "action"):
+        width = sum(
+            len(part["indices"])
+            if part.get("indices") is not None
+            else part.get("width")
+            or int(np.prod(source.features[part["key"]]["shape"]))
+            for part in source.spec[category]
+        )
+        indices = overrides.get(category, JOINT_SLOTS_BY_WIDTH.get(width))
+        if (
+            indices is None
+            or len(indices) != width
+            or len(set(indices)) != width
+            or any(type(slot) is not int or not 0 <= slot < 16 for slot in indices)
+        ):
+            raise ValueError(
+                f"{source.root}: configure fields.joint_slots.{category} for {width} native values"
+            )
+        slots[category] = tuple(indices)
+    return "robot_joint", slots
+
+
+def pack_control(values, valid, slots):
+    if values.shape != valid.shape or values.shape[-1] != len(slots):
+        raise ValueError(
+            f"Expected {len(slots)} control values and matching validity, got {values.shape}, {valid.shape}"
+        )
+    shape = (*values.shape[:-1], THREE_ROUTE_WIDTH)
+    packed = np.zeros(shape, dtype=values.dtype)
+    mask = np.zeros(shape, dtype=bool)
+    packed[..., list(slots)] = np.where(valid, values, 0)
+    mask[..., list(slots)] = valid
+    return packed, mask
+
+
+class PretrainSources:
+    """Resolve manifest anchors and read normalized controls for RobotVideoDataset."""
 
     def __init__(
         self,
         manifest,
-        dataset_id=None,
-        robot_type=None,
-        split="train",
-        video_size=(256, 352),
-        video_layout="pixel",
-        wrist_size=(128, 176),
-        text_embedding_cache_dir=None,
-        context_len=128,
-        pretrained_norm_stats=None,
-        include_sidecar_context=False,
-        load_motion=False,
-        motion_size=(192, 160),
-        future_3d_supervision=False,
-        dataset_dirs=None,
-        val_set_proportion=None,
-        is_training_set=None,
-        num_frames=None,
-        action_video_freq_ratio=None,
-        processor=None,
+        dataset_id,
+        robot_type,
+        split,
+        pretrained_norm_stats,
+        training,
+        three_route=False,
     ):
-        # The last six keys can be inherited from configs/_base_/pretrain_idm.yaml.
-        # The manifest is the source of truth for paths, subsets and windows.
         self.sources = list(sources_for(manifest, dataset_id, robot_type, split))
         if not self.sources or not sum(map(len, self.sources)):
             raise ValueError(
@@ -1229,14 +1275,19 @@ class PretrainDataset:
         self.ends = np.cumsum([len(source) for source in self.sources]).tolist()
         self.norm = {}
         groups = {stats_group(source) for source in self.sources}
-        if text_embedding_cache_dir and len(groups) != 1:
+        if training and len(groups) != 1 and not three_route:
             raise ValueError(
                 "Stock Vanilla training needs one dataset/robot group per loader; set dataset_id and robot_type"
             )
-        if not pretrained_norm_stats and text_embedding_cache_dir:
+        if not pretrained_norm_stats and training:
             raise ValueError(
                 "Vanilla training requires pretrained_norm_stats; compute it from the same manifest"
             )
+        self.projections = (
+            [three_route_slots(source) for source in self.sources]
+            if three_route
+            else None
+        )
         if pretrained_norm_stats:
             path = Path(pretrained_norm_stats)
             if path.is_file() and len(groups) != 1:
@@ -1258,65 +1309,11 @@ class PretrainDataset:
                     raise ValueError(
                         f"Normalization contract differs for {source.root}"
                     )
-        self.video_size, self.motion_size = tuple(video_size), tuple(motion_size)
-        self.video_layout, self.wrist_size = video_layout, tuple(wrist_size)
-        if video_layout not in {"pixel", W0_LAYOUT}:
-            raise ValueError(f"Unsupported pretraining video_layout: {video_layout}")
-        if video_layout == W0_LAYOUT and (
-            min(*self.video_size, *self.wrist_size) < 1
-            or self.video_size[1] != 2 * self.wrist_size[1]
-        ):
-            raise ValueError(
-                "W0 needs positive video_size/wrist_size and head width equal to two wrist widths"
-            )
-        self.cache_dir = (
-            Path(text_embedding_cache_dir) if text_embedding_cache_dir else None
-        )
-        self.context_len = context_len
-        self.include_sidecar_context = include_sidecar_context
-        self.load_motion, self.future_3d_supervision = (
-            load_motion,
-            future_3d_supervision,
-        )
 
     def __len__(self):
         return self.ends[-1]
 
-    @lru_cache(maxsize=32)  # noqa: B019 - Bound cached text tensors per worker.
-    def _text_embedding(self, prompt):
-        import torch
-
-        digest = sha256(prompt.encode("utf-8")).hexdigest()
-        payload = torch.load(
-            self.cache_dir / f"{digest}.t5_len{self.context_len}.wan22ti2v5b.pt",
-            weights_only=True,
-            map_location="cpu",
-        )
-        mask = payload["mask"].bool()
-        return payload["context"].masked_fill(~mask[..., None], 0), torch.ones_like(
-            mask
-        )
-
-    def _pack_w0(self, source, episode, head, anchor_time):
-        """Match Vanilla's premerged W0 T-canvas. Decode only the anchor wrists."""
-        import torch
-
-        height, width = self.video_size
-        wrist_height, wrist_width = self.wrist_size
-        canvas = head.new_zeros((3, head.shape[1], height + wrist_height, width))
-        canvas[:, :, :height] = head
-        present = [True]
-        for i, side in enumerate(WRIST_CAMERA_KEYS):
-            key = source.cameras[side]
-            query = source.video_query(episode, key, anchor_time)
-            available = query is not None and query[0].is_file()
-            present.append(available)
-            if available:
-                wrist = decode_video(query, source.video_fps(key), self.wrist_size)
-                canvas[:, :1, height:, i * wrist_width : (i + 1) * wrist_width] = wrist
-        return canvas, torch.tensor(present, dtype=torch.bool)
-
-    def __getitem__(self, index):
+    def read(self, index):
         import torch
 
         if not 0 <= index < len(self):
@@ -1330,29 +1327,16 @@ class PretrainDataset:
         if doc:
             state, sm = normalize(state, sm, doc["state"]["default"])
             action, am = normalize(action, am, doc["action"]["default"])
+        if self.projections is not None:
+            projection, slots = self.projections[n]
+            state, sm = pack_control(state, sm, slots["state"])
+            action, am = pack_control(action, am, slots["action"])
         _, _, _, _, _, time, task_ids = source.episode_data(episode)
         positions = anchor + source.video_offsets
         timestamps = time[positions]
-        query = source.video_query(episode, source.camera, timestamps)
-        if query is None:
-            raise ValueError(
-                f"Missing RGB video reference: {source.root} episode row {episode}"
-            )
-        head = decode_video(query, source.video_fps(source.camera), self.video_size)
-        if self.video_layout == W0_LAYOUT:
-            video, views = self._pack_w0(source, episode, head, timestamps[:1])
-        else:
-            video = head
         task, subtask = source.text(episode, anchor, task_ids[anchor])
-        text = (
-            f"{task}\nSubtask: {subtask}"
-            if subtask and self.include_sidecar_context
-            else task
-        )
-        prompt = PROMPT.format(task=text)
         row = source.episodes[episode]
         sample = {
-            "video": video,
             "proprio": torch.from_numpy(state[None]),
             "action": torch.from_numpy(action),
             "proprio_dim_is_pad": torch.from_numpy(~sm),
@@ -1360,7 +1344,6 @@ class PretrainDataset:
             "action_is_pad": torch.zeros(len(action), dtype=torch.bool),
             "proprio_is_pad": torch.zeros(1, dtype=torch.bool),
             "image_is_pad": torch.zeros(len(positions), dtype=torch.bool),
-            "prompt": prompt,
             "task": task,
             "subtask": subtask,
             "sidecar_valid": bool(subtask),
@@ -1372,34 +1355,19 @@ class PretrainDataset:
             "timestamps": torch.tensor(timestamps),
             "dataset_root": str(source.root),
         }
-        if self.cache_dir:
-            sample["context"], sample["context_mask"] = self._text_embedding(prompt)
-        if self.video_layout == W0_LAYOUT:
-            sample["video_layout"] = W0_LAYOUT
-            sample["video_view_present"] = views
-            sample["video_view_loss_mask"] = torch.tensor((True, False, False))
-        if self.future_3d_supervision:
-            sample["future_3d_rgb"] = head[:, -1].add(1).mul(0.5).contiguous()
-            sample["future_3d_valid"] = torch.tensor(True)
-        if self.load_motion:
-            motion = source.video_query(episode, source.motion, timestamps)
-            available = motion is not None and motion[0].is_file()
-            sample["motion_valid"] = torch.full(
-                (len(positions),), available, dtype=torch.bool
-            )
-            sample["motion_encoding"] = (
-                source.features.get(source.motion, {})
-                .get("info", {})
-                .get("motion.encoding", "")
-            )
-            sample["motion"] = (
-                decode_video(motion, source.video_fps(source.motion), self.motion_size)
-                if available
-                else torch.zeros(
-                    (3, len(positions), *self.motion_size), dtype=torch.float32
-                )
-            )
-        return sample
+        if self.projections is not None:
+            sample["action_tokenizer_source"] = projection
+        return source, episode, timestamps, sample
+
+
+def PretrainDataset(manifest, dataset_id=None, robot_type=None, **kwargs):
+    """Compatibility entry point for existing Hydra manifests."""
+    from humanwam.datasets.lerobot.robot_video_dataset import RobotVideoDataset
+
+    kwargs.setdefault("video_size", (256, 352))
+    return RobotVideoDataset(
+        manifest=manifest, dataset_id=dataset_id, robot_type=robot_type, **kwargs
+    )
 
 
 def normalize(values, valid, stats):

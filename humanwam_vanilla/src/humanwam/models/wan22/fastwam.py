@@ -2675,6 +2675,7 @@ class FastWAM(torch.nn.Module):
         video_seq_len: int,
         context_embedding_cache: Optional[torch.Tensor] = None,
         cross_attn_kv_cache: Optional[list] = None,
+        action_tokenizer_source: Optional[str] = None,
     ) -> torch.Tensor:
         action_pre = self.action_expert.pre_dit(
             action_tokens=latents_action,
@@ -2682,6 +2683,7 @@ class FastWAM(torch.nn.Module):
             context=context,
             context_mask=context_mask,
             context_embedding_cache=context_embedding_cache,
+            action_tokenizer_source=action_tokenizer_source,
         )
         action_tokens = self.mot.forward_action_with_video_cache(
             action_tokens=action_pre["tokens"],

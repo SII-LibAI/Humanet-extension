@@ -1,0 +1,24 @@
+_base_: pretrain_data_idm.example.yaml
+ddp_find_unused_parameters: true
+experiment:
+  name: pretrain_data_three_route
+  action_representation: three_route_52
+model:
+  proprio_dim: 52
+  video_dit_config:
+    action_dim: 52
+  action_dit_config:
+    action_dim: 52
+    separate_ego_action_tokenizer: false
+    action_tokenizer_sources: [human_eef, robot_joint, handson]
+    default_action_tokenizer_source: human_eef
+data:
+  train:
+    dataset_id: null
+    robot_type: null
+    three_route: true
+    include_sidecar_context: false
+    load_motion: false
+paths:
+  output_dir: ./outputs/pretrain_data_three_route
+  pretrain_source_manifest: ./configs/pretrain_data_sources.example.yaml

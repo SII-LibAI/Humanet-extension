@@ -205,7 +205,23 @@ def main():
         jobs.append((root, entry, window))
         groups.append(group)
         if args.show_mapping:
-            resolved = {"dataset_id": entry["id"], "fps": info["fps"], **mapping}
+            fields = dict(mapping["fields"])
+            for category in ("state", "action"):
+                if category in fields:
+                    fields[category] = [
+                        {
+                            **part,
+                            "width": part.get("width")
+                            or int(np.prod(info["features"][part["key"]]["shape"])),
+                        }
+                        for part in fields[category]
+                    ]
+            resolved = {
+                "dataset_id": entry["id"],
+                "fps": info["fps"],
+                **mapping,
+                "fields": fields,
+            }
             signature = json.dumps(resolved, sort_keys=True)
             item = mappings.setdefault(
                 signature, {**resolved, "example_root": str(root), "root_count": 0}

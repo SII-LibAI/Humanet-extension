@@ -11,7 +11,7 @@ import time
 import numpy as np
 import torch
 from accelerate import Accelerator, DataLoaderConfiguration
-from accelerate.utils import send_to_device
+from accelerate.utils import DistributedDataParallelKwargs, send_to_device
 from omegaconf import DictConfig
 from PIL import Image
 from torch.optim.lr_scheduler import ConstantLR, CosineAnnealingLR, LinearLR, SequentialLR
@@ -368,6 +368,10 @@ class Wan22Trainer:
             mixed_precision=self.mixed_precision,
             step_scheduler_with_optimizer=False,
             dataloader_config=self._accelerator_dataloader_config(),
+            kwargs_handlers=(
+                [DistributedDataParallelKwargs(find_unused_parameters=True)]
+                if cfg.get("ddp_find_unused_parameters", False) else []
+            ),
         )
 
         _ds_plugin = getattr(self.accelerator.state, "deepspeed_plugin", None)

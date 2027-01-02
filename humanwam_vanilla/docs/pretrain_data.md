@@ -1,6 +1,6 @@
 # Vanilla 预训练数据入口
 
-本阶段通过配置增加 `humanwam.pretrain_data.PretrainDataset`。用同一份来源清单得到 RGB、state、action、时间戳、逐维有效位、本体、动作路由、当前 sidecar 文本，以及可选的 Motion。模型与现有训练入口无需改动。G2A 的紧凑 Joint 视图在读入时按 `field_descriptions` 提取，继续使用原来的 MP4 和 LeRobot v3 episode 索引。
+预训练使用 `RobotVideoDataset` 的 `manifest` 入口。`pretrain_data.py` 按来源解析控制字段、锚点、归一化和有效位。`RobotVideoDataset` 用原有的视频解码后端、图像归一化、W0 拼接和文本缓存组装样本。G2A 的紧凑 Joint 视图在读入时按 `field_descriptions` 提取，使用原始 MP4 和 LeRobot v3 episode 索引。
 
 ## 1. G2A 转换 sidecar
 
@@ -22,7 +22,7 @@ python scripts/convert_agibot_g2a_sidecar.py /data/g2a/task/data --output /tmp/s
 
 W0 配方读取主相机的完整 RGB 窗口，左右腕相机各读锚帧，再组为 Vanilla 原生的 T 形画面。默认主相机 `256×352`，每个腕相机 `128×176`，输出 `[3,T,384,352]`。相机缺失时对应腕槽用零值填充，样本返回 `[main,left,right]` 的 `video_view_present`。当前 Vanilla W0 仍编码固定腕槽，`video_view_present` 记录是否有真实画面。未来 RGB 只监督主相机。单视角可用 `video_layout: pixel`。
 
-在代码里先看 `src/humanwam/pretrain_data.py` 的 `preset()`（按来源选主相机和动作列），再看 `interndata_preset()`（按机器人本体选 Joint/EEF）与 `resolve_source_mapping()`（套用 `fields` 覆盖并选择左右腕相机）。`PretrainDataset._pack_w0()` 只负责把锚帧腕相机放到模型对应区域。
+先看 `src/humanwam/pretrain_data.py` 的 `preset()`、`interndata_preset()` 和 `resolve_source_mapping()`，分别负责默认列、本体布局和配置覆盖。`PretrainSources.read()` 读取一个训练锚点的数值、时间和有效位。再看 `RobotVideoDataset._get_pretrain_sample()`，它组装图像、文本和可选监督。`--show-mapping` 中 Joint 不显示四元数顺序，原生列的宽度从各根的 `meta/info.json` 展开。
 
 ## 3. 生成训练统计
 
@@ -66,4 +66,4 @@ python scripts/train.py --config configs/pretrain_data_idm.local.yaml --print-co
 python scripts/train.py --config configs/pretrain_data_idm.local.yaml
 ```
 
-仅测试读取时可直接调用 `PretrainDataset(manifest, dataset_id="egopro")[0]`，省略文本缓存和统计参数可拿到未归一化的训练表示。入口依赖 Vanilla 环境已有的 PyArrow/PyYAML/PyAV/Torch，EEF 变换额外使用 `scipy`。
+仅测试读取时可调用 `RobotVideoDataset(manifest=manifest, dataset_id="egopro", video_size=(256, 352))[0]`。省略文本缓存和统计参数可读到未归一化的训练表示。旧的 `humanwam.pretrain_data.PretrainDataset` 配置名仍会转到同一套 `RobotVideoDataset`。原有按固定 `shape_meta` 配置的 Vanilla 训练继续走原入口。Manifest 的锚点由来源适配生成，旧入口的预构建帧或 latent 缓存没有接入这套索引。

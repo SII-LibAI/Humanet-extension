@@ -16,9 +16,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from omegaconf import DictConfig, OmegaConf
 
 from hydra.utils import instantiate
-from .base_lerobot_dataset import (
-    BaseLerobotDataset,
-    _resolve_temporal_resampling_by_root)
 from .lerobot.datasets.video_utils import decode_video_frames
 from .temporal_resampling import (
     TEMPORAL_RESAMPLING_PROVENANCE_VERSION,
@@ -925,11 +922,24 @@ def _future_main_view(video, image_is_pad):
     return rgb.clamp_(0, 1).contiguous(), ~torch.as_tensor(image_is_pad[-1], dtype=torch.bool)
 
 
+def _pack_w0_views(head, wrists, wrist_size):
+    """Place normalized head and wrist frames into the W0 canvas."""
+    channels, frames, height, width = head.shape
+    wrist_height, wrist_width = wrist_size
+    canvas = head.new_zeros((channels, frames, height + wrist_height, width))
+    canvas[:, :, :height] = head
+    for side, wrist in enumerate(wrists):
+        if wrist is not None:
+            start = side * wrist_width
+            canvas[:, :wrist.shape[1], height:, start:start + wrist_width] = wrist
+    return canvas
+
+
 class RobotVideoDataset(torch.utils.data.Dataset):
     def __init__(
         self,
-        dataset_dirs,
-        shape_meta,
+        dataset_dirs=None,
+        shape_meta=None,
         num_frames=33,
         video_size=[384, 640],
         camera_key=None,
@@ -987,7 +997,51 @@ class RobotVideoDataset(torch.utils.data.Dataset):
         action_time_offset_frames: int = 0, # native-frame offset for action queries; EgoStandard uses +1
         video_timestamp_tolerance_s: float = 1e-4,
         require_full_horizon: bool = False, # expose only anchors whose state/action/video windows need no padding
+        manifest=None,
+        dataset_id=None,
+        robot_type=None,
+        split="train",
+        video_layout="pixel",
+        wrist_size=(128, 176),
+        include_sidecar_context=False,
+        load_motion=False,
+        motion_size=(192, 160),
+        three_route=False,
     ):
+        self._pretrain_sources = None
+        if manifest is not None:
+            from humanwam.pretrain_data import PretrainSources, W0_LAYOUT
+
+            self.video_size = tuple(video_size)
+            self.wrist_size = tuple(wrist_size)
+            if video_layout not in {"pixel", W0_LAYOUT}:
+                raise ValueError(f"Unsupported pretraining video_layout: {video_layout}")
+            if video_layout == W0_LAYOUT and (
+                min(*self.video_size, *self.wrist_size) < 1
+                or self.video_size[1] != 2 * self.wrist_size[1]
+            ):
+                raise ValueError("W0 needs positive view sizes and head width equal to two wrist widths")
+            self.video_layout = video_layout
+            self.video_backend = video_backend
+            self.motion_size = tuple(motion_size)
+            self.load_motion = load_motion
+            self.include_sidecar_context = include_sidecar_context
+            self.future_3d_supervision = future_3d_supervision
+            self.text_prompt_template = text_prompt_template
+            self.normalize_transform = Normalize(args={"mean": 0.5, "std": 0.5})
+            self._init_text_context(
+                context_len, text_embedding_cache_dir, text_embedding_fallback_cache_dirs,
+                text_embedding_pack_dir, text_context_cache_size,
+            )
+            self._pretrain_sources = PretrainSources(
+                manifest, dataset_id, robot_type, split, pretrained_norm_stats,
+                training=text_embedding_cache_dir is not None or text_embedding_pack_dir is not None,
+                three_route=three_route,
+            )
+            return
+
+        from .base_lerobot_dataset import BaseLerobotDataset, _resolve_temporal_resampling_by_root
+
         norm_stats_weighting = str(norm_stats_weighting).lower()
         self.mask_bad_segment_action_loss = bool(mask_bad_segment_action_loss)
         self.norm_stats_weighting = norm_stats_weighting
@@ -1348,31 +1402,10 @@ class RobotVideoDataset(torch.utils.data.Dataset):
         self.lerobot_dataset._set_return_images(True)
 
         self.video_size = video_size
-        self.context_len = int(context_len)
-        self.text_embedding_cache_dir = text_embedding_cache_dir
-        self._text_embedding_cache_dir_ready = False
-        if text_embedding_fallback_cache_dirs is None:
-            text_embedding_fallback_cache_dirs = []
-        elif isinstance(text_embedding_fallback_cache_dirs, (str, os.PathLike)):
-            text_embedding_fallback_cache_dirs = [text_embedding_fallback_cache_dirs]
-        self.text_embedding_fallback_cache_dirs = [
-            str(path) for path in text_embedding_fallback_cache_dirs
-        ]
-        self.text_embedding_pack_dir = (
-            str(text_embedding_pack_dir)
-            if text_embedding_pack_dir is not None
-            else None
+        self._init_text_context(
+            context_len, text_embedding_cache_dir, text_embedding_fallback_cache_dirs,
+            text_embedding_pack_dir, text_context_cache_size,
         )
-        self._text_embedding_pack = (
-            TextEmbeddingPack(
-                self.text_embedding_pack_dir,
-                context_len=self.context_len,
-            )
-            if self.text_embedding_pack_dir is not None
-            else None
-        )
-        self.text_context_cache_size = int(text_context_cache_size)
-        self._reset_text_context_cache_state()
         self.skip_padding_as_possible = skip_padding_as_possible
         self.max_padding_retry = max_padding_retry
         self.concat_multi_camera = concat_multi_camera
@@ -1570,6 +1603,8 @@ class RobotVideoDataset(torch.utils.data.Dataset):
                         len(self.video_sample_indices), self.num_frames)
 
     def __len__(self):
+        if getattr(self, "_pretrain_sources", None) is not None:
+            return len(self._pretrain_sources)
         if self._frame_valid_indices is not None:
             return len(self._frame_valid_indices)
         if self._full_horizon_index is not None:
@@ -1631,8 +1666,11 @@ class RobotVideoDataset(torch.utils.data.Dataset):
                 transforms_F.resize(multicam[i], size=size, antialias=True)
                 for i, size in enumerate(((256, 352), (128, 176), (128, 176)))
             )
-            canvas = torch.cat((head, torch.cat((left, right), dim=-1)), dim=-2)
-            return self.normalize_transform(canvas).permute(1, 0, 2, 3).contiguous()
+            head, left, right = (
+                self.normalize_transform(view).permute(1, 0, 2, 3)
+                for view in (head, left, right)
+            )
+            return _pack_w0_views(head, (left, right), (128, 176))
         elif self.concat_multi_camera == "robotwin":
             cam_top = transforms_F.resize(
                 multicam[0], size=[256, 320],
@@ -1873,10 +1911,7 @@ class RobotVideoDataset(torch.utils.data.Dataset):
             else self.text_prompt_template.format(task=task)
         )
 
-        context, context_mask = self._get_cached_text_context(instruction)
-        # NOTE: to keep consistent with wan2.2's behavior
-        context[~context_mask] = 0.0
-        context_mask = torch.ones_like(context_mask)
+        context, context_mask = self._wan_text_context(instruction)
 
         camera_pose_delta = None
         camera_pose_valid = None
@@ -2012,6 +2047,36 @@ class RobotVideoDataset(torch.utils.data.Dataset):
         self._instruction_epoch = int(epoch)
         self._instruction_draw_ordinal = 0
 
+    def _init_text_context(
+        self, context_len, text_embedding_cache_dir, text_embedding_fallback_cache_dirs,
+        text_embedding_pack_dir, text_context_cache_size,
+    ):
+        self.context_len = int(context_len)
+        self.text_embedding_cache_dir = text_embedding_cache_dir
+        self._text_embedding_cache_dir_ready = False
+        if text_embedding_fallback_cache_dirs is None:
+            text_embedding_fallback_cache_dirs = []
+        elif isinstance(text_embedding_fallback_cache_dirs, (str, os.PathLike)):
+            text_embedding_fallback_cache_dirs = [text_embedding_fallback_cache_dirs]
+        self.text_embedding_fallback_cache_dirs = [
+            str(path) for path in text_embedding_fallback_cache_dirs
+        ]
+        self.text_embedding_pack_dir = (
+            str(text_embedding_pack_dir)
+            if text_embedding_pack_dir is not None
+            else None
+        )
+        self._text_embedding_pack = (
+            TextEmbeddingPack(
+                self.text_embedding_pack_dir,
+                context_len=self.context_len,
+            )
+            if self.text_embedding_pack_dir is not None
+            else None
+        )
+        self.text_context_cache_size = int(text_context_cache_size)
+        self._reset_text_context_cache_state()
+
     def _reset_text_context_cache_state(self) -> None:
         """Create an empty process-local LRU and reset its counters.
 
@@ -2101,5 +2166,62 @@ class RobotVideoDataset(torch.utils.data.Dataset):
 
         return context, context_mask
 
+    def _wan_text_context(self, prompt):
+        context, mask = self._get_cached_text_context(prompt)
+        return context.masked_fill(~mask[..., None], 0), torch.ones_like(mask)
+
+    def _decode_pretrain_view(self, query, fps, size):
+        path, timestamps = query
+        frames = decode_video_frames(
+            path, timestamps.tolist(), tolerance_s=0.45 / fps, backend=self.video_backend,
+        )
+        frames = transforms_F.resize(frames, list(size), antialias=True)
+        return self.normalize_transform(frames).permute(1, 0, 2, 3).contiguous()
+
+    def _get_pretrain_sample(self, index):
+        source, episode, timestamps, sample = self._pretrain_sources.read(index)
+        query = source.video_query(episode, source.camera, timestamps)
+        if query is None:
+            raise ValueError(f"Missing RGB video reference: {source.root} episode row {episode}")
+        head = self._decode_pretrain_view(query, source.video_fps(source.camera), self.video_size)
+        sample["video"] = head
+        if self.video_layout != "pixel":
+            wrists = []
+            for side in ("left", "right"):
+                key = source.cameras[side]
+                query = source.video_query(episode, key, timestamps[:1])
+                wrist = None
+                if query is not None and query[0].is_file():
+                    wrist = self._decode_pretrain_view(query, source.video_fps(key), self.wrist_size)
+                wrists.append(wrist)
+            sample["video"] = _pack_w0_views(head, wrists, self.wrist_size)
+            sample["video_layout"] = self.video_layout
+            sample["video_view_present"] = torch.tensor([True, *(wrist is not None for wrist in wrists)])
+            sample["video_view_loss_mask"] = torch.tensor([True, False, False])
+
+        task = sample["task"]
+        if self.include_sidecar_context and sample["sidecar_valid"]:
+            task = f"{task}\nSubtask: {sample['subtask']}"
+        prompt = task if self.text_prompt_template is None else self.text_prompt_template.format(task=task)
+        sample["prompt"] = prompt
+        if self.text_embedding_cache_dir is not None or self._text_embedding_pack is not None:
+            sample["context"], sample["context_mask"] = self._wan_text_context(prompt)
+        if self.future_3d_supervision:
+            sample["future_3d_rgb"] = head[:, -1].add(1).mul(0.5).contiguous()
+            sample["future_3d_valid"] = torch.tensor(True)
+        if self.load_motion:
+            motion = source.video_query(episode, source.motion, timestamps)
+            available = motion is not None and motion[0].is_file()
+            sample["motion_valid"] = torch.full((len(timestamps),), available, dtype=torch.bool)
+            sample["motion_encoding"] = source.features.get(source.motion, {}).get("info", {}).get("motion.encoding", "")
+            sample["motion"] = (
+                self._decode_pretrain_view(motion, source.video_fps(source.motion), self.motion_size)
+                if available
+                else torch.zeros((3, len(timestamps), *self.motion_size), dtype=torch.float32)
+            )
+        return sample
+
     def __getitem__(self, idx):
+        if getattr(self, "_pretrain_sources", None) is not None:
+            return self._get_pretrain_sample(idx)
         return self._get(idx)

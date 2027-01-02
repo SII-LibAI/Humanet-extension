@@ -4,12 +4,14 @@ from typing import Any, Optional
 import torch
 import torch.nn.functional as F
 
+from humanwam.action_layout import action_valid_mask
 from humanwam.utils.logging_config import get_logger
 
 from .fastwam_joint import FastWAMJoint
 from .future_3d import NUM_QUERIES, Future3DExpert, OmegaTeacher, extend_idm_attention_mask
 
 logger = get_logger(__name__)
+THREE_ROUTE_HEADS = frozenset({"human_eef", "robot_joint", "handson"})
 
 
 class FastWAMIDM(FastWAMJoint):
@@ -212,6 +214,11 @@ class FastWAMIDM(FastWAMJoint):
         )
         noisy_action = self.train_action_scheduler.add_noise(action, noise_action, timestep_action)
         target_action = self.train_action_scheduler.training_target(action, noise_action, timestep_action)
+        action_dim_valid = inputs.get("action_dim_valid")
+        if action_dim_valid is not None:
+            valid = action_valid_mask(action, action_dim_valid, action_is_pad)
+            noisy_action = noisy_action.masked_fill(~valid, 0)
+            target_action = target_action.masked_fill(~valid, 0)
 
         # Branch C: teacher-forcing cond-video.
         # Each sample is independently noised with probability `video_cond_noise_prob`.
@@ -386,13 +393,15 @@ class FastWAMIDM(FastWAMJoint):
             loss_video = weighted_video_loss_per_sample.mean()
 
         action_loss_elem = F.mse_loss(pred_action.float(), target_action.float(), reduction="none")
-        action_dim_valid = inputs.get("action_dim_valid", None)
+        three_route = THREE_ROUTE_HEADS == frozenset(self.action_expert.action_tokenizer_sources)
+        component_indices = {} if three_route else None
         action_loss_per_sample = self._action_loss_per_sample(
             action_loss_elem=action_loss_elem,
             action_is_pad=action_is_pad,
             action_dim_valid=action_dim_valid,
             component_weights=self.action_component_loss_weights,
             num_arms=self.action_component_num_arms,
+            component_indices=component_indices,
         )
         action_weight = self.train_action_scheduler.training_weight(timestep_action).to(
             action_loss_per_sample.device, dtype=action_loss_per_sample.dtype
@@ -403,6 +412,7 @@ class FastWAMIDM(FastWAMJoint):
             action_is_pad=action_is_pad,
             action_dim_valid=action_dim_valid,
             num_arms=self.action_component_num_arms,
+            component_indices=component_indices,
         )
         weighted_action_loss_per_sample = action_loss_per_sample * action_weight
         source_action_losses: dict[str, torch.Tensor] = {}
@@ -461,6 +471,9 @@ class FastWAMIDM(FastWAMJoint):
         seed: Optional[int] = None,
         rand_device: str = "cpu",
         tiled: bool = False,
+        action_tokenizer_source: Optional[str] = None,
+        action_dim_valid: Optional[torch.Tensor] = None,
+        proprio_dim_is_pad: Optional[torch.Tensor] = None,
     ) -> dict[str, Any]:
         # Reuse infer_joint pipeline and keep infer_action output contract.
         out = self.infer_joint(
@@ -481,6 +494,9 @@ class FastWAMIDM(FastWAMJoint):
             tiled=tiled,
             test_action_with_infer_action=False,
             decode_video=False,
+            action_tokenizer_source=action_tokenizer_source,
+            action_dim_valid=action_dim_valid,
+            proprio_dim_is_pad=proprio_dim_is_pad,
         )
         return {"action": out["action"]}
 
@@ -504,9 +520,15 @@ class FastWAMIDM(FastWAMJoint):
         tiled: bool = False,
         test_action_with_infer_action: bool = True,
         decode_video: bool = True,
+        action_tokenizer_source: Optional[str] = None,
+        action_dim_valid: Optional[torch.Tensor] = None,
+        proprio_dim_is_pad: Optional[torch.Tensor] = None,
     ) -> dict[str, Any]:
         del negative_prompt, text_cfg_scale, test_action_with_infer_action
         self.eval()
+        if THREE_ROUTE_HEADS == frozenset(self.action_expert.action_tokenizer_sources):
+            if action_tokenizer_source not in self.action_expert.action_tokenizer_sources or action_dim_valid is None:
+                raise ValueError("Three-route inference needs action_tokenizer_source and the target's action_dim_valid")
 
         if action is not None:
             logger.warning(
@@ -537,6 +559,9 @@ class FastWAMIDM(FastWAMJoint):
             device=rand_device,
             dtype=torch.float32,
         ).to(device=self.device, dtype=self.torch_dtype)
+        if action_dim_valid is not None:
+            action_dim_valid = torch.as_tensor(action_dim_valid, dtype=torch.bool, device=self.device)
+            latents_action = latents_action.masked_fill(~action_dim_valid, 0)
 
         input_image = input_image.to(device=self.device, dtype=self.torch_dtype)
         packed_wrist_latents = None
@@ -564,6 +589,8 @@ class FastWAMIDM(FastWAMJoint):
                 context=context,
                 context_mask=context_mask,
                 proprio=proprio,
+                action_tokenizer_source=action_tokenizer_source,
+                proprio_dim_is_pad=proprio_dim_is_pad,
             )
 
         # Stage 1: denoise video only.
@@ -651,8 +678,11 @@ class FastWAMIDM(FastWAMJoint):
                 video_kv_cache=video_kv_cache,
                 attention_mask=attention_mask,
                 video_seq_len=video_seq_len,
+                action_tokenizer_source=action_tokenizer_source,
             )
             latents_action = self.infer_action_scheduler.step(pred_action, step_delta_action, latents_action)
+            if action_dim_valid is not None:
+                latents_action = latents_action.masked_fill(~action_dim_valid, 0)
 
         result = {
             "action": latents_action[0].detach().to(device="cpu", dtype=torch.float32),

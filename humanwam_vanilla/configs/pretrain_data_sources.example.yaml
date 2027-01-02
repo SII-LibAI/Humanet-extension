@@ -8,16 +8,20 @@ window:
 # override thresholds. Motion is mapped only by the egopro preset.
 sources:
   - id: egopro
-    enabled: false
+    enabled: true
     roots: /inspire/qb-ilm/project/embodied-basic-model/zhangjianing-253108140206/HUMANDATASET/egosuite_v3/egopro
     fields:
-      # Optional overrides, with null for a deliberately absent wrist.
       camera: observation.images.head_left
       wrist_cameras:
         left: observation.images.left_wrist
         right: observation.images.right_wrist
   - id: egopro-body
-    enabled: false 
+    enabled: false
+    fields:
+      camera: observation.images.head_left
+      wrist_cameras:
+        left: observation.images.left_wrist
+        right: observation.images.right_wrist
     roots: /inspire/qb-ilm/project/embodied-basic-model/zhangjianing-253108140206/HUMANDATASET/egosuite_v3/egopro-body
   - id: egostand
     enabled: true
@@ -26,49 +30,62 @@ sources:
     enabled: false
     roots: /inspire/qb-ilm/project/embodied-basic-model/zhangjianing-253108140206/HUMANDATASET/egosuite_v3/egostand-body
   - id: egodex
-    enabled: false
+    enabled: true
     roots: /inspire/qb-ilm/project/embodied-basic-model/zhangjianing-253108140206/HUMANDATASET/Egodex-LerobotV3
   - id: agibot-g2a
     preset: g2a
-    enabled: false
+    enabled: true
     roots: /inspire/qb-ilm/project/embodied-basic-model/zhangjianing-253108140206/DATASET/Agibot_2026_Lerobotv3/ImitationLearning
+    fields:
+      camera: observation.images.top_head
+      wrist_cameras:
+        left: observation.images.hand_left
+        right: observation.images.hand_right
   - id: agibot-a2d
     preset: a2d
-    enabled: false
+    enabled: true
     roots: /inspire/qb-ilm/project/embodied-basic-model/zhangjianing-253108140206/DATASET/Agibotv3.0
+    fields:
+      camera: observation.images.head
+      wrist_cameras:
+        left: observation.images.hand_left
+        right: observation.images.hand_right
   - id: interndata-a1
-    enabled: false
+    enabled: true
     # The Joint preset dispatches per meta/info.json robot_type and keeps each
     # embodiment in its own statistics file. Point at the whole v3 release.
     roots: /inspire/qb-ilm/project/embodied-basic-model/zhangjianing-253108140206/DATASET/InternData-A1-v30
   # Enable only one control contract per root in a manifest.
   - id: hunyuan
     preset: hunyuan-retarget
-    enabled: false
+    enabled: true
     roots: /inspire/qb-ilm/project/embodied-basic-model/zhangjianing-253108140206/HUMANDATASET/Hunyuan-Lerobot-V3
   - id: openhumanwam-humannet
     preset: humanwam
-    enabled: false
+    enabled: true
     roots: /inspire/qb-ilm/project/embodied-basic-model/zhangjianing-253108140206/HUMANDATASET/Open-HumanWAM-50k-humannet/humannet
-    # Bind the real camera and control columns from the selected part.
+    # Camera-frame wrist poses use the extrinsic at each target frame.
     fields:
-      frame: source_native
+      frame: camera
+      output_frame: world
       camera: observation.images.cam_high
       order: wxyz
+      sides: lr
       camera_pose:
         columns: [observation.cam_extrinsic]
         order: wxyz
         axes: opencv
+        direction: source_from_camera
   - id: robochallenge-v2
     preset: robochallenge
-    enabled: false
+    enabled: true
     roots: /inspire/qb-ilm/project/embodied-basic-model/zhangjianing-253108140206/DATASET/Robochallengev2_lerobotv3
   - id: bench2dex
     enabled: false
     roots: /inspire/qb-ilm/project/embodied-basic-model/zhangjianing-253108140206/HUMANDATASET/bench2dex-lerobotv3
   - id: handson
     preset: native
-    enabled: false
+    enabled: true
     # Set to the converted HandsOn V3 root containing meta/info.json.
     roots: /inspire/qb-ilm/project/embodied-basic-model/zhangjianing-253108140206/HUMANDATASET/handson_v3/train
     fields:

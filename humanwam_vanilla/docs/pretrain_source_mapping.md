@@ -1,6 +1,8 @@
 # 预训练数据映射表
 
-实际路径和启用项从 `configs/pretrain_data_sources.example.yaml` 复制到你的来源清单里配置。字段映射在 `src/humanwam/pretrain_data.py` 的 `preset()`、`interndata_preset()` 与 `resolve_source_mapping()`。每个统计文件在 `pretrain_data.contract.fields` 记录动作列和处理参数。相机运行时的最终映射可用 `compute_pretrain_norm_stats.py 清单 --show-mapping` 查看。
+实际路径和启用项从 `configs/pretrain_data_sources.example.yaml` 复制到你的来源清单里配置。字段映射在 `src/humanwam/pretrain_data.py` 的 `preset()`、`interndata_preset()` 与 `resolve_source_mapping()`。每个统计文件在 `pretrain_data.contract.fields` 记录动作列和处理参数。用 `python scripts/compute_pretrain_norm_stats.py 清单 --show-mapping` 查看各来源和本体的相机映射与 `route`。
+
+动作路由默认是 `<控制类型>/<robot_type>`，例如 `eef16/egopro`、`joint/g2a`、`joint/arx5`。`robot_type` 默认读自 `meta/info.json`，也可以由来源条目覆盖。Bench2Dex 使用 `dexterous/<robot_type>`，HandsOn 显式使用 `fields.route: dexterous/handson52`。加载器把路由以 `route_id` 放进样本，归一化按 `(数据源 ID, robot_type)` 分组。
 
 | 数据来源或预设 | RGB 主相机 | 入口 state / action | 活动区间 | Motion |
 | --- | --- | --- | --- | --- |
@@ -11,11 +13,11 @@
 | Hunyuan，清单 ID `hunyuan` 用 `hunyuan-retarget` 预设 | `observation.images.cam_high` | 从外部 `action.parquet` 取 `human_eef.*`，按未来世界坐标 pose 构造 EEF16 | 开 | 关闭 |
 | Hunyuan 原生 `hunyuan` | `observation.images.cam_high` | 备用入口，读取主表左手在前的 `observation.state/action`，将每手 `xyzw` 转成 `wxyz`。同一个源目录在一份清单只选择原生或 retarget 之一 | 关闭 | 关闭 |
 | Open-HumanWAM `humannet/part-*` | 从 part 的 `meta/info.json` 在 `fields.camera` 指定 | EEF16，实际 part 决定列名、手别、四元数与参考系。`humanwam` 预设可在清单覆盖 `fields.state/action/order/sides/frame` | 关闭 | 关闭 |
-| AgiBot G2A `g2a` | `observation.images.top_head` | 从 193D state 与 44D action 的 `field_descriptions` 取左右臂关节和夹爪，拼出 Joint16 `[左 7, 左夹爪, 右 7, 右夹爪]` | 关闭 | 关闭 |
+| AgiBot G2A `g2a` | `observation.images.top_head` | 从各分片的 `field_descriptions` 取左右臂关节和夹爪，拼出 Joint16 `[左 7, 左夹爪, 右 7, 右夹爪]`。读入时使用各自的原始列宽和索引，归一化按抽取后的字段顺序合并 | 关闭 | 关闭 |
 | 去年版 AgiBot `a2d` | `observation.images.head` | 从 `observation.states.{joint,effector}.position` 和 `actions.{joint,effector}.position` 取同序 Joint16，单独统计 | 关闭 | 关闭 |
 | InternData-A1 `interndata-a1` | 优先 `images.rgb.head`，兼容实际声明的 `observation.images.head` 和 `observation.images.image0` | 按 `robot_type` 选下表的原生 Joint。双臂可另选 `interndata-a1-eef`，前提是 part 带左右 TCP、夹爪和头相机外参，输出 EEF16 | 关闭 | 关闭 |
 | RoboChallenge V2 `robochallenge` | ARX5 样例用 `observation.images.head`，其它转换版按本体在清单中绑定 | ARX5、UR5、ALOHA、DOS-W1 各自用转换后的 `observation.state/action` Joint 列。ARX5 样例为 7D；其它本体以实际 Parquet 为准 | 关闭 | 关闭 |
-| Bench2Dex `bench2dex` | `observation.images.cam_overhead`，实际主视角可覆盖 | 已有 V3 转换结果的原生 state/action，传播 `frame_valid` 和 `action_valid_mask`。首版来源清单默认关闭 | 关闭 | 关闭 |
+| Bench2Dex `bench2dex` | `observation.images.cam_overhead`，实际主视角可覆盖 | 灵巧手本体按 `robot_type` 分路，读取 V3 原生关节状态和控制指令，保持各本体的维度及列顺序，传播 `frame_valid` 和 `action_valid_mask` | 关闭 | 关闭 |
 
 人类 retarget EEF16 每手布局为 `[x,y,z,qw,qx,qy,qz,grasp]`，左手在前。位置和姿态都保留世界参考系，不读取外参来改动作坐标。各类 source 保留独立统计、原 episode、帧号和时间戳，便于同步 sidecar 及视频。原 manifest 中 retarget 项的 `fields.camera_pose` 覆盖需移除；`fields.frame: source_native` 在 retarget 项兼容为 `world`。
 
@@ -27,6 +29,7 @@
 | Hunyuan | `observation.images.cam_left_wrist` / `observation.images.cam_right_wrist` |
 | AgiBot G2A、A2D | `observation.images.hand_left` / `observation.images.hand_right` |
 | InternData-A1 | `images.rgb.hand_left` / `images.rgb.hand_right`。只有 `images.rgb.hand` 的 Franka 数据放左槽，右槽缺失 |
+| RoboChallenge V2 | ALOHA、DOS-W1 按左右腕键或 `observation.images.left/right` 匹配。ARX5、UR5 优先用明确的腕部键或 `observation.images.cam_arm`，旧格式可用 `observation.images.left`，单腕放左槽，右槽留空 |
 | EgoStand、EgoStand-body、EgoDex 样例 | 仅主视角，左右腕槽都缺失 |
 | 手型、任务转换版与其它来源 | 按 `meta/info.json` 的真实视频键用 `fields.wrist_cameras.left/right` 覆盖。未知的 `left/right` 通用键要先确认镜头角色 |
 
@@ -62,10 +65,14 @@ V3 数据卡主列 ARX Lift-2、AgileX Split Aloha、A2D、Franka；官方 A1.5 
     kind: dexterous
     route: dexterous/handson52
     camera: observation.images.front  # 现有 HandsOn 转换器的主视角
+    wrist_cameras:
+      left: observation.images.wrist_left
+      right: observation.images.wrist_right
+    sides: rl  # 原数据右手在前，加载器输出左手在前
     state: [{key: observation.state, width: 52}]
     action: [{key: action, width: 52}]
     action_offset: 0  # 仅适用于 action 已和当前观测配对的数据
 ```
 
-3. 如有效位列名不同，转换时映射到 `state_valid_mask`、`action_valid_mask` 和可选 `frame_valid`。运行 `compute_pretrain_norm_stats.py` 时指定 `--dataset handson`，得到该手型的独立统计。Wuji 等不同手型分别注册自己的路由、宽度和统计。
+3. 如有效位列名不同，转换时映射到 `state_valid_mask`、`action_valid_mask` 和可选 `frame_valid`。HandsOn 每手 26 维，加载器把状态、动作和对应有效位一起换成左前右后。运行 `compute_pretrain_norm_stats.py` 时指定 `--dataset handson`。如果已经生成旧顺序的统计，加 `--overwrite` 重算。Wuji 等不同手型分别注册自己的路由、宽度和统计。
 4. 数据可先用单路 loader 验证张量、掩码和控制时序。之后做联合训练时，在动作投影层按该 route 增加原生宽度的输入输出头；EEF16 仍用自己的头。灵巧手模型投影留在后续模型阶段。

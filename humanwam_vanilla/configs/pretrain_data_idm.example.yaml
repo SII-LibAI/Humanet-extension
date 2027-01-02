@@ -23,7 +23,7 @@ model:
     action_dim: 16
 data:
   train:
-    _target_: humanwam.pretrain_data.PretrainDataset
+    _target_: humanwam.datasets.lerobot.robot_video_dataset.RobotVideoDataset
     _recursive_: false
     manifest: ${paths.pretrain_source_manifest}
     dataset_id: egopro
